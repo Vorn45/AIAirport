@@ -85,6 +85,9 @@ class TeamConfig(BaseModel):
     # Skip the (expensive) Leader review when the automated check already failed for a real
     # code reason: the failure output goes straight back to Staff.
     skip_leader_review_on_failed_check: bool = True
+    # Don't re-review output that is byte-identical to something already approved for the same goal
+    # (recorded in <workspace>/.agentctl/MEMORY.md).
+    reuse_reviewed_work: bool = True
     leader: AgentRole
     # Optional cheaper model that does the per-task review/check instead of the Leader.
     reviewer: AgentRole | None = None

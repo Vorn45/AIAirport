@@ -63,3 +63,14 @@ npm run dev
 ```
 
 Or build `frontend` (`npm run build`) so FastAPI serves the compiled UI directly at `http://127.0.0.1:8000`.
+
+## Project memory (saves tokens on repeat work)
+
+Each project folder gets `.agentctl/MEMORY.md` the first time you run a goal on it. It is plain markdown you can read and edit:
+
+- **Summary**: short project digest, rebuilt only when the project structure changes (a cheap *Memory* model can write it).
+- **Notes**: your own rules for the AI (always sent), e.g. "never edit legacy/".
+- **Lessons**: facts learned from past runs (working test commands, repeated mistakes).
+- **Reviewed & approved files**: a table of files already approved, with a content hash and the goal.
+
+Effects: the Leader inspects far less when the memory is fresh, Staff are told which files were already approved and unchanged, and re-running the same goal does not pay for a review when the output is byte-identical to what was approved. Delete a table row, or the whole file, to force a fresh look. Turn the review reuse off with `reuse_reviewed_work: false` in the team config. Consider adding `.agentctl/` to the project's `.gitignore`.

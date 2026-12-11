@@ -274,6 +274,7 @@ class LeaderAgent:
         )
         self.last_added_roles: list[AgentRole] = []
         self._digest_cache: dict[str, str] = {}
+        self.memory_was_fresh = False  # True if MEMORY.md already matched the project's structure
 
     def bind(self, usage: Any, memory: ProjectMemory | None) -> None:
         """Attach the run's token tracker and project memory after construction."""
@@ -289,6 +290,7 @@ class LeaderAgent:
             return ""
         key = str(workspace.root)
         if key not in self._digest_cache:
+            self.memory_was_fresh = self.memory.is_fresh(workspace.root, project_obj)
             self._digest_cache[key] = self.memory.get_digest(
                 workspace.root, project_obj, self.team, self.usage
             )
@@ -391,6 +393,16 @@ class LeaderAgent:
         digest = self._memory_digest(workspace, project_obj) if project_obj else ""
         memory_block = f"PROJECT MEMORY:\n{digest}\n\n" if digest else ""
         symbols_cap = 3000 if digest else 6000
+        reviewed = (
+            self.memory.unchanged_reviewed_paths(workspace.root)
+            if digest and self.memory is not None and workspace is not None
+            else []
+        )
+        if reviewed:
+            memory_block += (
+                "ALREADY REVIEWED & APPROVED, UNCHANGED SINCE (do not re-read or re-inspect these unless the "
+                f"goal needs them):\n{json.dumps(reviewed)}\n\n"
+            )
         base_prompt = (
             f"GOAL:\n{goal}\n\n"
             f"HOST_OS: {host_os}\n"
@@ -413,6 +425,9 @@ class LeaderAgent:
         skill_history: list[dict[str, Any]] = []
         if workspace is not None:
             pre_read_budget = max(5, min(8, self.team.max_skill_steps)) if deep_mode else min(3, self.team.max_skill_steps)
+            if digest and self.memory_was_fresh:
+                # Project already understood (MEMORY.md matches its structure): far fewer inspection calls.
+                pre_read_budget = min(pre_read_budget, 2)
             for _ in range(pre_read_budget):
                 plan_prompt = base_prompt
                 if skill_history:

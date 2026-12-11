@@ -8,7 +8,7 @@ from backend.agents.leader import LeaderAgent
 from backend.agents.orchestrator import Orchestrator
 from backend.agents.roles import default_team_config
 from backend.agents.staff import compact_history
-from backend.control.memory import ProjectMemory, deterministic_digest, fingerprint
+from backend.control.memory import ProjectMemory, deterministic_digest, file_sha
 from backend.control.store import StateStore
 from backend.control.usage import BudgetExceeded, UsageTracker
 from backend.models import (
@@ -187,7 +187,7 @@ def test_compact_history_trims_old_noise_but_keeps_owned_reads():
     assert len(json.dumps(out)) < len(json.dumps(history)) / 2
 
 
-# ---------- project memory ----------
+# ---------- project memory (.agentctl/MEMORY.md inside the workspace) ----------
 
 _PROJ = {
     "stack": ["Python"], "file_count": 3, "files_sample": ["app/a.py", "tests/t.py", "README.md"],
@@ -195,20 +195,26 @@ _PROJ = {
 }
 
 
-def test_memory_builds_once_and_rebuilds_when_project_changes(tmp_path):
-    mem = ProjectMemory(tmp_path / "memory")
+def test_memory_file_lives_in_workspace_and_keeps_user_notes(tmp_path):
+    mem = ProjectMemory()
     team = default_team_config()
     first = mem.get_digest(tmp_path, _PROJ, team)
-    assert first == deterministic_digest(_PROJ)
-    assert mem.load(tmp_path)["fingerprint"] == fingerprint(_PROJ)
+    md = tmp_path / ".agentctl" / "MEMORY.md"
+    assert md.exists() and first.startswith(deterministic_digest(_PROJ)[:30])
+    assert mem.is_fresh(tmp_path, _PROJ)
 
-    cached = mem.load(tmp_path)
-    cached["digest"] = "EDITED"
-    mem._save(tmp_path, cached)
-    assert mem.get_digest(tmp_path, _PROJ, team) == "EDITED"  # unchanged project -> reused
+    # the owner edits Notes by hand; it must survive and reach the prompt
+    md.write_text(md.read_text(encoding="utf-8").replace(
+        "_(Write rules for the AI here. They are sent on every run. Example: never edit legacy/.)_",
+        "Never edit legacy/. Tests are slow.",
+    ), encoding="utf-8")
+    assert "Never edit legacy/" in mem.get_digest(tmp_path, _PROJ, team)
 
+    # unchanged project -> summary reused; changed project -> rebuilt but notes kept
     changed = {**_PROJ, "file_count": 4, "files_sample": [*_PROJ["files_sample"], "app/b.py"]}
-    assert mem.get_digest(tmp_path, changed, team) != "EDITED"
+    assert not mem.is_fresh(tmp_path, changed)
+    assert "Never edit legacy/" in mem.get_digest(tmp_path, changed, team)
+    assert mem.is_fresh(tmp_path, changed)
 
 
 def test_memory_role_writes_digest_and_lessons_are_bounded(tmp_path):
@@ -216,12 +222,105 @@ def test_memory_role_writes_digest_and_lessons_are_bounded(tmp_path):
     team.memory = AgentRole(
         id="memory", name="Memory", role_type=RoleType.STAFF, provider=ProviderName.MOCK, model="cheap"
     )
-    mem = ProjectMemory(tmp_path / "memory")
+    mem = ProjectMemory()
     assert mem.get_digest(tmp_path, _PROJ, team).startswith("Mock memory")
     mem.add_lessons(tmp_path, [f"lesson {i} " + "x" * 400 for i in range(10)])
-    text = mem.get_digest(tmp_path, _PROJ, team)
-    lessons = [ln for ln in text.splitlines() if ln.startswith("- ")]
-    assert len(lessons) == 6 and all(len(ln) <= 205 for ln in lessons)
+    lessons = mem.load(tmp_path)["lessons"]
+    assert len(lessons) == 6 and all(len(x) <= 200 for x in lessons)
+
+
+def test_reviewed_table_roundtrip_and_change_detection(tmp_path):
+    mem = ProjectMemory()
+    (tmp_path / "a.py").write_text("print(1)\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("print(2)\n", encoding="utf-8")
+    mem.record_approved(tmp_path, "run-1", "Build X", ["a.py", "b.py"], date="2026-01-01")
+    assert sorted(mem.unchanged_reviewed_paths(tmp_path)) == ["a.py", "b.py"]
+    assert mem.is_already_approved(tmp_path, "build  x", "a.py", file_sha(tmp_path / "a.py"))
+    assert not mem.is_already_approved(tmp_path, "Different goal", "a.py", file_sha(tmp_path / "a.py"))
+
+    (tmp_path / "a.py").write_text("print('edited')\n", encoding="utf-8")
+    assert mem.unchanged_reviewed_paths(tmp_path) == ["b.py"]
+
+    md = tmp_path / ".agentctl" / "MEMORY.md"  # owner deletes a table row to force a re-look
+    md.write_text("\n".join(ln for ln in md.read_text(encoding="utf-8").splitlines() if "`b.py`" not in ln), encoding="utf-8")
+    assert mem.unchanged_reviewed_paths(tmp_path) == []
+
+
+def test_memory_file_is_hidden_from_agents(tmp_path):
+    from backend.control.conflict_guard import ConflictGuard
+    from backend.control.workspace import WorkspaceManager
+
+    ProjectMemory().add_lessons(tmp_path, ["x"])
+    (tmp_path / "real.py").write_text("1", encoding="utf-8")
+    assert WorkspaceManager(tmp_path, ConflictGuard()).list_files() == ["real.py"]
+
+
+def test_rerun_of_same_goal_skips_review_and_changed_goal_does_not(tmp_path, monkeypatch):
+    reviews = {"n": 0}
+    real_review = LeaderAgent.review_task
+
+    def _counting(self, task, ws):
+        reviews["n"] += 1
+        return real_review(self, task, ws)
+
+    monkeypatch.setattr(LeaderAgent, "review_task", _counting)
+    store = StateStore(tmp_path / "state")
+    ws = tmp_path / "ws"
+
+    def _run(goal):
+        orch = Orchestrator(team=default_team_config(), store=store)
+        return orch, orch.execute_run(orch.create_run(goal=goal, workspace_dir=ws))
+
+    _, first = _run("Build core module and tests")
+    assert first.status == GoalStatus.COMPLETED
+    first_reviews = reviews["n"]
+    assert first_reviews >= len(first.tasks)
+    md = (ws / ".agentctl" / "MEMORY.md").read_text(encoding="utf-8")
+    assert "Reviewed & approved files" in md and "app/core.py" in md
+
+    reviews["n"] = 0
+    _, second = _run("Build core module and tests")  # same goal, identical output
+    assert second.status == GoalStatus.COMPLETED
+    assert reviews["n"] == 0
+    assert any(e.event_type == "review_skipped" and "identical" in e.message for e in second.events)
+
+    reviews["n"] = 0
+    _, third = _run("Build core module, tests and a different feature")  # new goal -> reviewed again
+    assert reviews["n"] > 0
+
+
+def test_warm_memory_cuts_leader_planning_calls(tmp_path):
+    from backend.control.workspace import WorkspaceManager
+    from backend.control.conflict_guard import ConflictGuard
+
+    ws = tmp_path / "ws"
+    (ws / "app").mkdir(parents=True)
+    (ws / "app" / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    mem = ProjectMemory()
+    calls = {"n": 0}
+
+    class _Reader:
+        def complete_json(self, system_prompt, user_prompt, context=None):
+            calls["n"] += 1
+            if calls["n"] < 9:
+                return {"action": "list_files"}  # keeps asking to inspect more files
+            return {"plan_summary": "p", "tasks": [{"id": "t1", "title": "x", "description": "d",
+                    "assigned_role_id": "backend_dev", "owned_paths": ["app/a.py"]}]}
+
+    def _plan():
+        calls["n"] = 0
+        leader = LeaderAgent(default_team_config(), memory=mem)
+        leader.provider = _Reader()
+        wm = WorkspaceManager(ws, ConflictGuard())
+        try:
+            leader.plan_goal("g", "do it", wm.list_files(), workspace=wm, deep_mode=True)
+        except ValueError:
+            pass  # plan may fail validation after the reader gives up; we only count calls
+        return calls["n"]
+
+    cold = _plan()
+    warm = _plan()
+    assert warm < cold and warm <= 4
 
 
 def test_run_saves_lessons_and_memory_reaches_leader_prompt(tmp_path):
@@ -231,7 +330,7 @@ def test_run_saves_lessons_and_memory_reaches_leader_prompt(tmp_path):
     finished = orch.execute_run(run)
     assert finished.status == GoalStatus.COMPLETED
     saved = orch.memory.load(finished.workspace_dir)
-    assert saved.get("digest") and saved.get("lessons")
+    assert saved.get("digest") and saved.get("lessons") and saved.get("reviewed")
 
     seen = {}
     leader = LeaderAgent(default_team_config(), memory=orch.memory)

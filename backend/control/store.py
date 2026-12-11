@@ -52,7 +52,6 @@ class StateStore:
         self.state_dir = Path(state_dir).resolve()
         self.runs_dir = self.state_dir / "runs"
         self.uploads_dir = self.state_dir / "uploads"
-        self.memory_dir = self.state_dir / "memory"
         self.locks_file = self.state_dir / "locks.json"
         self.team_file = self.state_dir / "team.yaml"
         self._io_lock = threading.RLock()

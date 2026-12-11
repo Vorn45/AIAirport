@@ -16,7 +16,7 @@ from backend.control.conflict_guard import (
     LockConflictError,
 )
 from backend.control.git_worktree import GitWorktreeManager
-from backend.control.memory import ProjectMemory
+from backend.control.memory import ProjectMemory, file_sha
 from backend.control.store import StateStore
 from backend.control.usage import BudgetExceeded, UsageTracker
 from backend.control.verifier import Verifier
@@ -30,6 +30,7 @@ from backend.models import (
     ReviewDecision,
     TaskStatus,
     TeamConfig,
+    utc_now,
 )
 
 
@@ -68,7 +69,7 @@ class Orchestrator:
         self.cancel_event = threading.Event()
         self.budget_hit = False
         self.usage = UsageTracker(team.max_run_tokens)
-        self.memory = ProjectMemory(store.memory_dir)
+        self.memory = ProjectMemory()
 
     def _new_leader(self) -> LeaderAgent:
         leader = LeaderAgent(self.team)
@@ -122,6 +123,40 @@ class Orchestrator:
         try:
             self.memory.add_lessons(run.workspace_dir, lessons[:4])
         except OSError:  # memory is best-effort
+            pass
+
+    def _reuse_prior_approval(
+        self, run: GoalRun, task: AgentTask, task_ws: WorkspaceManager
+    ) -> ReviewDecision | None:
+        """Approve without a model call when every changed file is identical to already-approved output."""
+        if (
+            not self.team.reuse_reviewed_work
+            or not task.files_changed
+            or not (task.verification and task.verification.passed)
+        ):
+            return None
+        for change in task.files_changed:
+            sha = file_sha(task_ws.root / change.path)
+            if not self.memory.is_already_approved(run.workspace_dir, run.goal, change.path, sha):
+                return None
+        return ReviewDecision(
+            approved=True,
+            feedback="Identical to output already reviewed and approved for this same goal; check passed.",
+        )
+
+    def _record_approved(self, run: GoalRun, task: AgentTask, workspace: WorkspaceManager) -> None:
+        """Remember approved files (and their hashes) in the workspace's MEMORY.md."""
+        if not self.team.reuse_reviewed_work:
+            return
+        try:
+            self.memory.record_approved(
+                workspace.root,
+                run.id,
+                run.goal,
+                [c.path for c in task.files_changed],
+                date=utc_now().strftime("%Y-%m-%d"),
+            )
+        except Exception:  # memory is best-effort
             pass
 
     def create_run(
@@ -280,6 +315,11 @@ class Orchestrator:
             return
 
         staff_agent = StaffAgent(role, usage=self.usage)
+        known_good = (
+            self.memory.unchanged_reviewed_paths(workspace.root, limit=25)
+            if self.team.reuse_reviewed_work
+            else []
+        )
         feedback = (
             _format_decision_feedback(task.review)
             if task.review and not task.review.approved
@@ -352,6 +392,7 @@ class Orchestrator:
                         on_skill=_on_skill,
                         attachments=run.attachments,
                         cancel_check=self._check_cancelled,
+                        known_good_paths=known_good,
                     )
                     task.staff_notes = notes
                     task.files_changed = changes
@@ -411,25 +452,36 @@ class Orchestrator:
                     )
 
                 self._check_cancelled()
-                decision = (
-                    leader.quick_reject(task)
-                    if self.team.skip_leader_review_on_failed_check
-                    else None
-                )
+                decision = self._reuse_prior_approval(run, task, task_ws)
                 if decision is not None:
                     self._emit(
                         run,
                         actor="orchestrator",
                         event_type="review_skipped",
                         message=(
-                            f"Check failed for '{task.title}': sent output straight back to "
-                            f"{role.id} (no review model call, saves tokens)."
+                            f"'{task.title}' output is identical to work already reviewed & approved for "
+                            "this goal (see .agentctl/MEMORY.md): no review model call, saves tokens."
                         ),
                         task_id=task.id,
                         callback=callback,
                     )
                 else:
-                    decision = leader.review_task(task, task_ws)
+                    if self.team.skip_leader_review_on_failed_check:
+                        decision = leader.quick_reject(task)
+                    if decision is not None:
+                        self._emit(
+                            run,
+                            actor="orchestrator",
+                            event_type="review_skipped",
+                            message=(
+                                f"Check failed for '{task.title}': sent output straight back to "
+                                f"{role.id} (no review model call, saves tokens)."
+                            ),
+                            task_id=task.id,
+                            callback=callback,
+                        )
+                    else:
+                        decision = leader.review_task(task, task_ws)
                 task.review = decision
                 task.review_history.append(decision)
                 if decision.approved:
@@ -451,6 +503,7 @@ class Orchestrator:
                         )
                     task.status = TaskStatus.APPROVED
                     task.error = ""
+                    self._record_approved(run, task, workspace)
                     self._emit(
                         run,
                         actor=self.team.leader.id,

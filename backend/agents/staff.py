@@ -116,6 +116,7 @@ class StaffAgent:
         on_skill: SkillEventHook | None = None,
         attachments: list[AttachmentRef] | None = None,
         cancel_check: Callable[[], None] | None = None,
+        known_good_paths: list[str] | None = None,
     ) -> tuple[str, list[FileChange]]:
         """Run optional read/search skill steps, then apply patch/write operations through ConflictGuard."""
         existing_files = workspace.list_files(limit=300)
@@ -160,6 +161,11 @@ class StaffAgent:
             f"OWNED FILE PREVIEWS:\n{json.dumps(initial_owned_previews, indent=2)}\n"
             f"{attached_block}"
         )
+        if known_good_paths:
+            base_prompt += (
+                "\nALREADY REVIEWED & APPROVED, UNCHANGED SINCE (do not re-read or rewrite unless your task "
+                f"requires it): {json.dumps(known_good_paths)}\n"
+            )
         if previous_feedback:
             base_prompt += (
                 f"\nLEADER COMMENT & NEXT ACTION POINTS FOR {self.role.id} "

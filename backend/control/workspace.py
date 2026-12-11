@@ -19,6 +19,7 @@ IGNORED_DIRS = {
     "venv",
     "node_modules",
     "__pycache__",
+    ".agentctl",  # per-project memory file (MEMORY.md) lives here
     ".agentctl_state",
     ".agentctl_worktrees",
     ".pytest_cache",
