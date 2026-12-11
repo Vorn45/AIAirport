@@ -484,7 +484,7 @@ export default function App() {
       setLearnedProject(res);
       if (res.applied) {
         setTeam(res.team);
-        setVerifyCmd(res.suggested_verify_command || "");
+        setVerifyCmd("");
         setLearningMsg(
           `Tech Lead learned project (${res.stack.join(", ") || "Multi-file"}) and assigned ${res.suggested_staff.length} conflict-free Staff roles.`
         );
@@ -520,7 +520,7 @@ export default function App() {
       setCloneRepoUrl("");
       if (res.learned.applied) {
         setTeam(res.learned.team);
-        setVerifyCmd(res.learned.suggested_verify_command || "");
+        setVerifyCmd("");
         setLearningMsg(
           `Cloned into ${res.path}. Tech Lead learned (${res.learned.stack.join(", ") || "Multi-file"}) and assigned ${res.learned.suggested_staff.length} Staff roles.`
         );
@@ -2073,8 +2073,9 @@ export default function App() {
             />
           </div>
           <div className="composer-row">
-            <div style={{ display: "flex", gap: 6 }}>
+            <div className="composer-subrow">
               <input
+                style={{ flex: 1, minWidth: 180 }}
                 value={workspaceDir}
                 onChange={(e) => setWorkspaceDir(e.target.value)}
                 placeholder="Target project folder"
@@ -2105,12 +2106,25 @@ export default function App() {
                 Learn Roles
               </button>
             </div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <input
-                value={verifyCmd}
-                onChange={(e) => setVerifyCmd(e.target.value)}
-                placeholder="Verify cmd (optional)"
-              />
+            <div className="composer-subrow">
+              <div style={{ display: "flex", flex: 1, minWidth: 160, gap: 4, alignItems: "center" }}>
+                <input
+                  value={verifyCmd}
+                  onChange={(e) => setVerifyCmd(e.target.value)}
+                  placeholder="Verify cmd (optional)"
+                />
+                {verifyCmd.trim() && (
+                  <button
+                    className="secondary"
+                    type="button"
+                    title="Clear verify command"
+                    style={{ padding: "6px 9px" }}
+                    onClick={() => setVerifyCmd("")}
+                  >
+                    &times;
+                  </button>
+                )}
+              </div>
               <label
                 title={
                   autoApprove
@@ -2167,21 +2181,21 @@ export default function App() {
                 />
                 Deep 99%
               </label>
-            </div>
-            <button
+              <button
                 className="secondary"
                 disabled={busy || !goal.trim()}
                 onClick={() => void handleLaunch(true)}
               >
-              Plan Only
-            </button>
-            <button
-              className="primary"
-              disabled={busy || !goal.trim()}
-              onClick={() => void handleLaunch(false)}
-            >
-              Run Goal
-            </button>
+                Plan Only
+              </button>
+              <button
+                className="primary"
+                disabled={busy || !goal.trim()}
+                onClick={() => void handleLaunch(false)}
+              >
+                Run Goal
+              </button>
+            </div>
           </div>
         </div>
       </main>

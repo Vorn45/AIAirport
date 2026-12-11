@@ -219,15 +219,21 @@ body {
 }
 
 .composer-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr auto auto;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 
-@media (max-width: 900px) {
-  .composer-row {
-    grid-template-columns: 1fr;
-  }
+.composer-subrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.composer-subrow button {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .inspector-pane {
