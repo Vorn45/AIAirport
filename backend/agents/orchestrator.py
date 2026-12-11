@@ -528,14 +528,25 @@ class Orchestrator:
             self.store.save_run(run)
             final_cmd = verify_command or self.team.default_verify_command
             final_check_ok = True
+            final_check_error = ""
             if final_cmd:
                 check = verifier.run(final_cmd)
                 final_check_ok = check.passed
+                if not check.passed:
+                    err_snippet = (check.stderr or check.stdout).strip()[:300]
+                    final_check_error = (
+                        f"Final verify command '{final_cmd}' failed (exit {check.exit_code})"
+                        + (f": {err_snippet}" if err_snippet else ".")
+                    )
                 self._emit(
                     run,
                     actor="verifier",
                     event_type="final_verify",
-                    message=f"Final check '{final_cmd}': {'PASSED' if check.passed else 'FAILED'}",
+                    message=(
+                        f"Final check '{final_cmd}': PASSED"
+                        if check.passed
+                        else final_check_error
+                    ),
                     level="success" if check.passed else "error",
                     callback=callback,
                 )
@@ -590,11 +601,12 @@ class Orchestrator:
             else:
                 run.status = GoalStatus.FAILED
                 failed_ids = [t.id for t in run.tasks if t.status != TaskStatus.APPROVED]
-                run.final_summary = (
-                    f"Goal incomplete. Unapproved tasks: {failed_ids}."
-                    if failed_ids
-                    else f"Leader final audit rejected completion: {audit_note}"
-                )
+                if failed_ids:
+                    run.final_summary = f"Goal incomplete. Unapproved tasks: {failed_ids}."
+                elif not final_check_ok:
+                    run.final_summary = final_check_error
+                else:
+                    run.final_summary = f"Leader final audit rejected completion: {audit_note}"
                 self._emit(
                     run,
                     actor=self.team.leader.id,

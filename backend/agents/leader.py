@@ -101,7 +101,7 @@ RULES:
 1. Study the project manifests, stack, symbols, and file paths carefully.
 2. Design 2 to 5 concrete Staff roles tailored to THIS project's real folders and modules (for example: backend_dev, frontend_dev, api_dev, mobile_dev, qa_engineer, docs_writer).
 3. Every Staff role's `allowed_paths` MUST use non-overlapping glob patterns matching files/folders in this project (and MUST NOT overlap another Staff role's `allowed_paths` — never use `**` for a Staff role!).
-4. Suggest the right `suggested_verify_command` for this project's stack (for example: `pytest`, `npm test`, `npm run build`, `mvn test`, `go test ./...`, or `""` if none).
+4. Suggest `suggested_verify_command` ONLY if this project has a standalone project-wide test/build runner that works with no filename args (for example: `pytest`, `npm test`, `npm run build`, `mvn test`, `gradle test`, `go test ./...`); otherwise set `suggested_verify_command` to `""`. NEVER return a bare compiler name like `javac`, `python`, `gcc`, or `node`.
 
 Return JSON matching this exact schema:
 {
@@ -494,13 +494,17 @@ class LeaderAgent:
             for s in designed_roles:
                 rationales[s.id] = s.description
 
+        suggested_cmd = str(raw.get("suggested_verify_command") or "").strip()
+        if suggested_cmd.lower() in {"javac", "java", "python", "python3", "node", "gcc", "g++", "go"}:
+            suggested_cmd = ""
+
         return {
             "path": str(workspace.root),
             "project_purpose": str(raw.get("project_purpose") or "Project inspected by Tech Lead."),
             "architecture_notes": str(raw.get("architecture_notes") or ""),
             "stack": project_obj.get("stack", []),
             "file_count": int(project_obj.get("file_count", 0)),
-            "suggested_verify_command": str(raw.get("suggested_verify_command") or ""),
+            "suggested_verify_command": suggested_cmd,
             "suggested_staff": designed_roles,
             "role_rationales": rationales,
         }

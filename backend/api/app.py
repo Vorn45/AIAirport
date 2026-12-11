@@ -264,8 +264,7 @@ def create_app(
 
         if req.apply_to_team:
             team.staff = learned["suggested_staff"]
-            if learned.get("suggested_verify_command"):
-                team.default_verify_command = str(learned["suggested_verify_command"])
+            team.default_verify_command = str(learned.get("suggested_verify_command") or "")
             store.save_team_config(team)
         return {
             **learned,

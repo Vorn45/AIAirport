@@ -503,9 +503,7 @@ export default function App() {
       setLearnedProject(res);
       if (res.applied) {
         setTeam(res.team);
-        if (res.suggested_verify_command && !verifyCmd.trim()) {
-          setVerifyCmd(res.suggested_verify_command);
-        }
+        setVerifyCmd(res.suggested_verify_command || "");
         setLearningMsg(
           `Tech Lead learned project (${res.stack.join(", ") || "Multi-file"}) and assigned ${res.suggested_staff.length} conflict-free Staff roles.`
         );
@@ -540,6 +538,7 @@ export default function App() {
       if (res.selected) {
         setScanPath(res.selected);
         setWorkspaceDir(res.selected);
+        setVerifyCmd("");
         await handleScanProject(res.selected);
         if (autoAssignOnSelect) {
           await handleLearnProject(res.selected, true);
@@ -556,6 +555,7 @@ export default function App() {
     setBrowserOpen(false);
     setScanPath(chosenPath);
     setWorkspaceDir(chosenPath);
+    setVerifyCmd("");
     await handleScanProject(chosenPath);
     if (autoAssignOnSelect) {
       await handleLearnProject(chosenPath, true);
