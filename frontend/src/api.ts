@@ -20,8 +20,28 @@ export interface TeamConfig {
   default_verify_command: string;
   use_git_worktrees: boolean;
   max_skill_steps: number;
+  max_run_tokens?: number;
+  skip_leader_review_on_failed_check?: boolean;
   leader: AgentRole;
+  reviewer?: AgentRole | null;
+  memory?: AgentRole | null;
   staff: AgentRole[];
+}
+
+export interface ModelOption {
+  label: string;
+  provider: ProviderName;
+  cli_command: string;
+  model: string;
+}
+
+export interface ModelGroup {
+  id: string;
+  label: string;
+  kind: "cli" | "api" | "mock";
+  connected: boolean;
+  hint: string;
+  models: ModelOption[];
 }
 
 export interface FileLock {
@@ -215,6 +235,7 @@ export const api = {
     request<{ status: string; version: string; default_workspace: string }>("/api/health"),
   listClis: () => request<Record<string, CLIInfo>>("/api/clis"),
   listSkills: () => request<Record<string, { name: string; description: string }>>("/api/skills"),
+  listModels: (live = true) => request<ModelGroup[]>(`/api/models?live=${live}`),
   providersStatus: () => request<ProvidersStatus>("/api/providers/status"),
   saveProviderKeys: (payload: {
     anthropic_api_key?: string;

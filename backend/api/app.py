@@ -24,6 +24,7 @@ from backend.agents.orchestrator import Orchestrator
 from backend.agents.roles import default_team_config
 from backend.config import settings
 from backend.control.conflict_guard import ConflictGuard
+from backend.control.models_catalog import build_catalog
 from backend.control.metrics import (
     browse_computer_folders,
     compute_role_performance,
@@ -233,6 +234,11 @@ def create_app(
             "openai_base_url": settings.openai_base_url,
             "clis": detect_installed_clis(),
         }
+
+    @app.get("/api/models")
+    def list_models(live: bool = True) -> list[dict[str, object]]:
+        """Models selectable per role, grouped by connection, with whether each is ready to use."""
+        return build_catalog(live_gemini=live)
 
     @app.post("/api/providers/keys")
     def update_provider_keys(req: UpdateProviderKeysRequest) -> dict[str, object]:

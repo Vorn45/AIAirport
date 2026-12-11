@@ -205,3 +205,19 @@ def test_cancel_endpoint_for_idle_and_unknown_run(tmp_path):
     run = client.post("/api/runs", json={"goal": "Build thing", "plan_only": True}).json()
     res = client.post(f"/api/runs/{run['id']}/cancel")
     assert res.status_code == 200 and res.json()["cancelling"] is False
+
+
+def test_models_catalog_reflects_connections(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "anthropic_api_key", "")
+    client = _client(tmp_path)
+    groups = {g["id"]: g for g in client.get("/api/models", params={"live": "false"}).json()}
+    assert groups["gemini_api"]["connected"] is False
+    assert groups["mock"]["connected"] is True
+    claude_models = {m["model"] for m in groups["claude_cli"]["models"]}
+    assert {"claude-opus-5-5", "claude-sonnet-5-5"} <= claude_models
+    assert all(m["provider"] == "cli" and m["cli_command"] == "claude" for m in groups["claude_cli"]["models"])
+    monkeypatch.setattr(settings, "gemini_api_key", "k")
+    groups = {g["id"]: g for g in client.get("/api/models", params={"live": "false"}).json()}
+    assert groups["gemini_api"]["connected"] is True
+    assert any(m["model"] == "gemini-3.5-flash-lite" for m in groups["gemini_api"]["models"])

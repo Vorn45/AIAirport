@@ -7,6 +7,7 @@ import {
   FilesystemBrowse,
   GoalRun,
   LearnProjectResult,
+  ModelGroup,
   PerformanceSummary,
   ProviderName,
   ProvidersStatus,
@@ -15,6 +16,7 @@ import {
   api,
 } from "./api";
 import CartoonWorkflow from "./CartoonWorkflow";
+import { ConnectPanel, ModelChoice, ModelPicker } from "./Connect";
 
 type View = "threads" | "project" | "performance" | "team" | "locks";
 type InspectorTab = "diff" | "checks" | "locks" | "action";
@@ -192,29 +194,6 @@ const TEAM_PRESETS: TeamPreset[] = [
   },
 ];
 
-const AI_LINK_GUIDES = [
-  {
-    name: "Antigravity (agy Account Sign-In)",
-    steps: "No API key needed! Click 'Launch agy Sign-In' under Connect Keys / Account Sign-In (or run 'agy' once in terminal to sign in with Google). Then click 'Antigravity (agy Signed-In)'.",
-  },
-  {
-    name: "Claude Account / Anthropic API",
-    steps: "Account Sign-In: install Claude Code CLI and run 'claude login' with your Claude Pro/Max account. Or via API: paste key at console.anthropic.com (sk-ant-...) into ANTHROPIC_API_KEY.",
-  },
-  {
-    name: "Gemini (Google AI Studio Key)",
-    steps: "Create a key at aistudio.google.com/apikey and paste into GEMINI_API_KEY (or use Antigravity 'agy' CLI for Google account sign-in).",
-  },
-  {
-    name: "OpenAI / Codex Account / OpenRouter",
-    steps: "Account Sign-In: install OpenAI Codex CLI and run 'codex login' with ChatGPT Plus/Pro. Or via API: paste OPENAI_API_KEY (and optional Base URL for OpenRouter/Groq).",
-  },
-  {
-    name: "Local Ollama (Free Offline)",
-    steps: "Run 'ollama serve' and pull a model (e.g. 'ollama pull qwen2.5-coder'). Click Local Ollama preset, set Base URL to http://localhost:11434/v1, and save any dummy key like 'ollama'.",
-  },
-];
-
 function DiffBlock({ patch }: { patch: string }) {
   if (!patch.trim()) {
     return <p style={{ color: "var(--muted)", fontSize: "0.84rem" }}>No diff captured yet.</p>;
@@ -273,13 +252,8 @@ export default function App() {
   const [bossNote, setBossNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [anthropicKey, setAnthropicKey] = useState("");
-  const [geminiKey, setGeminiKey] = useState("");
-  const [openaiKey, setOpenaiKey] = useState("");
-  const [openaiBaseUrl, setOpenaiBaseUrl] = useState("");
-  const [showKeySetup, setShowKeySetup] = useState(false);
-  const [showLinkGuide, setShowLinkGuide] = useState(false);
   const [keysSavedMsg, setKeysSavedMsg] = useState("");
+  const [modelGroups, setModelGroups] = useState<ModelGroup[]>([]);
   const [teamSavedMsg, setTeamSavedMsg] = useState("");
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [editingPathsId, setEditingPathsId] = useState<string | null>(null);
@@ -288,7 +262,7 @@ export default function App() {
 
   async function refreshAll() {
     try {
-      const [h, ps, perf, t, r, l, sk] = await Promise.all([
+      const [h, ps, perf, t, r, l, sk, mg] = await Promise.all([
         api.health(),
         api.providersStatus(),
         api.getPerformance(),
@@ -296,10 +270,12 @@ export default function App() {
         api.listRuns(),
         api.listLocks(),
         api.listSkills(),
+        api.listModels(false).catch(() => [] as ModelGroup[]),
       ]);
+      setModelGroups(mg);
+      void api.listModels(true).then(setModelGroups).catch(() => undefined); // adds live Gemini models
       setHealthText(`v${h.version} online`);
       setProvidersStatus(ps);
-      setOpenaiBaseUrl(ps.openai_base_url || "");
       setPerformance(perf);
       setTeam(t);
       setRuns(r);
@@ -640,29 +616,30 @@ export default function App() {
     await persistTeam(team, "Team configuration saved.");
   }
 
-  async function handleSaveKeys() {
+  async function refreshConnections() {
+    try {
+      const [ps, mg] = await Promise.all([api.providersStatus(), api.listModels(true)]);
+      setProvidersStatus(ps);
+      setModelGroups(mg);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleSaveKeys(payload: {
+    anthropic_api_key?: string;
+    gemini_api_key?: string;
+    openai_api_key?: string;
+    openai_base_url?: string;
+  }) {
     setBusy(true);
     setKeysSavedMsg("");
     setError("");
     try {
-      const payload: {
-        anthropic_api_key?: string;
-        gemini_api_key?: string;
-        openai_api_key?: string;
-        openai_base_url?: string;
-      } = {
-        openai_base_url: openaiBaseUrl.trim(),
-      };
-      if (anthropicKey.trim()) payload.anthropic_api_key = anthropicKey.trim();
-      if (geminiKey.trim()) payload.gemini_api_key = geminiKey.trim();
-      if (openaiKey.trim()) payload.openai_api_key = openaiKey.trim();
       const updated = await api.saveProviderKeys(payload);
       setProvidersStatus(updated);
-      setAnthropicKey("");
-      setGeminiKey("");
-      setOpenaiKey("");
-      setOpenaiBaseUrl(updated.openai_base_url || "");
-      setKeysSavedMsg("API keys saved to .env and active now.");
+      setModelGroups(await api.listModels(true));
+      setKeysSavedMsg("Saved to .env and active now. The model dropdowns below are updated.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -677,7 +654,9 @@ export default function App() {
     try {
       const res = await api.launchCliLogin(cliName);
       if (res.launched) {
-        setKeysSavedMsg(res.message || `Opened terminal sign-in for ${cliName}.`);
+        setKeysSavedMsg(
+          res.message || `Opened a terminal for ${cliName}. Finish signing in there, then click Test.`
+        );
       } else {
         setError(res.error || `Could not launch ${cliName} sign-in.`);
       }
@@ -733,8 +712,8 @@ export default function App() {
     setTeam(nextTeam);
     setTeamSavedMsg("");
     setTestResults({});
-    if (preset.defaultOpenAiBaseUrl && !openaiBaseUrl.trim()) {
-      setOpenaiBaseUrl(preset.defaultOpenAiBaseUrl);
+    if (preset.defaultOpenAiBaseUrl && !providersStatus?.openai_base_url?.includes("localhost")) {
+      void api.saveProviderKeys({ openai_base_url: preset.defaultOpenAiBaseUrl }).then(setProvidersStatus);
     }
     const missingKeys = Array.from(
       new Set(
@@ -743,16 +722,13 @@ export default function App() {
           .filter((x): x is string => Boolean(x))
       )
     );
-    if (missingKeys.length > 0 && preset.id !== "cli_agents") {
-      setShowKeySetup(true);
-    }
     setBusy(true);
     try {
       const saved = await api.updateTeam(nextTeam);
       setTeam(saved);
       setTeamSavedMsg(
         missingKeys.length > 0
-          ? `Saved preset "${preset.label}" — still needs ${missingKeys.join(", ")} (paste it above, or pick a Ready preset).`
+          ? `Saved preset "${preset.label}" — still needs ${missingKeys.join(", ")} (connect it in Step 1 above, or pick a Ready preset).`
           : `Applied preset "${preset.label}" and saved.`
       );
       setError("");
@@ -827,6 +803,64 @@ export default function App() {
       nextTeam,
       `Saved ${role.id} -> ${choice.provider} / ${choice.cli_command || choice.model}.`
     );
+  }
+
+  function changeRoleModel(role: AgentRole, choice: ModelChoice) {
+    if (!team) return;
+    setTestResults((prev) => {
+      const copy = { ...prev };
+      delete copy[role.id];
+      return copy;
+    });
+    void persistTeam(
+      buildUpdatedTeam(team, role.id, {
+        provider: choice.provider,
+        model: choice.model,
+        cli_command: choice.cli_command,
+      }),
+      `Saved ${role.id} -> ${choice.cli_command || choice.provider} / ${choice.model}.`
+    );
+  }
+
+  function setAllStaffModel(choice: ModelChoice) {
+    if (!team) return;
+    void persistTeam(
+      {
+        ...team,
+        staff: team.staff.map((s) => ({
+          ...s,
+          provider: choice.provider,
+          model: choice.model,
+          cli_command: choice.cli_command,
+        })),
+      },
+      `Set all Staff to ${choice.cli_command || choice.provider} / ${choice.model}.`
+    );
+  }
+
+  function setHelperRole(kind: "reviewer" | "memory", choice: ModelChoice | null) {
+    if (!team) return;
+    if (!choice) {
+      void persistTeam({ ...team, [kind]: null }, `Turned off ${kind}.`);
+      return;
+    }
+    const role: AgentRole = {
+      id: kind,
+      name: kind === "reviewer" ? "Task Reviewer" : "Project Memory",
+      role_type: kind === "reviewer" ? "leader" : "staff",
+      provider: choice.provider,
+      model: choice.model,
+      cli_command: choice.cli_command,
+      description:
+        kind === "reviewer"
+          ? "Checks each finished task using a cheaper model than the Leader."
+          : "Writes a short project summary that is reused across runs.",
+      allowed_paths: ["**"],
+      denied_paths: [],
+      skills: [],
+      can_write_files: false,
+    };
+    void persistTeam({ ...team, [kind]: role }, `Saved ${kind} -> ${choice.model}.`);
   }
 
   function toggleRoleSkill(roleId: string, skillId: string) {
@@ -1555,187 +1589,15 @@ export default function App() {
                 ))}
               </datalist>
 
-              {providersStatus && (
-                <div className="card" style={{ marginBottom: 14 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                    <div className="section-label" style={{ margin: 0 }}>Connected AI Credentials &amp; CLIs</div>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button
-                        className="primary"
-                        style={{ padding: "5px 10px", fontSize: "0.78rem" }}
-                        onClick={() => setShowKeySetup((v) => !v)}
-                      >
-                        {showKeySetup ? "Hide Connect Setup" : "Connect Keys / Sign In"}
-                      </button>
-                      <button
-                        className="secondary"
-                        style={{ padding: "5px 10px", fontSize: "0.78rem" }}
-                        disabled={busy}
-                        onClick={() => void handleTestRole(team.leader)}
-                      >
-                        Test Leader ({team.leader.provider})
-                      </button>
-                      <button
-                        className="secondary"
-                        style={{ padding: "5px 10px", fontSize: "0.78rem" }}
-                        onClick={() => setShowLinkGuide((v) => !v)}
-                      >
-                        {showLinkGuide ? "Hide Link Guide" : "? How to Link AI"}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="cli-pills" style={{ marginTop: 8 }}>
-                    <span className={`cli-pill mono ${providersStatus.api_keys.anthropic ? "ok" : ""}`}>
-                      ANTHROPIC_API_KEY: {providersStatus.api_keys.anthropic ? "configured" : "not set"}
-                    </span>
-                    <span className={`cli-pill mono ${providersStatus.api_keys.gemini ? "ok" : ""}`}>
-                      GEMINI_API_KEY: {providersStatus.api_keys.gemini ? "configured" : "not set"}
-                    </span>
-                    <span className={`cli-pill mono ${providersStatus.api_keys.openai ? "ok" : ""}`}>
-                      OPENAI_API_KEY: {providersStatus.api_keys.openai ? "configured" : "not set"}
-                    </span>
-                    {Object.entries(providersStatus.clis).map(([name, info]) => (
-                      <span key={name} className={`cli-pill mono ${info.installed ? "ok" : ""}`}>
-                        CLI {name}: {info.installed ? "installed" : "not found"}
-                      </span>
-                    ))}
-                  </div>
-                  {testResults[team.leader.id] && (
-                    <div
-                      className="mono"
-                      style={{
-                        marginTop: 8,
-                        fontSize: "0.8rem",
-                        color: testResults[team.leader.id].ok ? "#86efac" : "#fca5a5",
-                      }}
-                    >
-                      Leader test: {testResults[team.leader.id].text}
-                    </div>
-                  )}
-
-                  {showKeySetup && (
-                    <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
-                      <div style={{ marginBottom: 12, padding: 10, borderRadius: 8, background: "rgba(15, 23, 42, 0.55)", border: "1px solid var(--border)" }}>
-                        <div className="section-label">Option 1: Sign In with AI Account (No API Key Needed)</div>
-                        <div style={{ fontSize: "0.78rem", color: "var(--muted)", marginBottom: 8 }}>
-                          Use your signed-in subscription/Google account via official local CLIs (<span className="mono">agy</span>, <span className="mono">claude</span>, <span className="mono">codex</span>):
-                        </div>
-                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                          <button
-                            className="secondary"
-                            disabled={busy || !providersStatus.clis.agy?.installed}
-                            style={{ padding: "5px 10px", fontSize: "0.78rem" }}
-                            title="Open interactive Antigravity CLI (Google account sign-in)"
-                            onClick={() => void handleLaunchCliLogin("agy")}
-                          >
-                            {providersStatus.clis.agy?.installed
-                              ? "Sign In / Open Antigravity (agy)"
-                              : "Antigravity (agy not installed)"}
-                          </button>
-                          <button
-                            className="secondary"
-                            disabled={busy || !providersStatus.clis.claude?.installed}
-                            style={{ padding: "5px 10px", fontSize: "0.78rem" }}
-                            title="Run 'claude login' to sign in with your Claude Pro/Max account"
-                            onClick={() => void handleLaunchCliLogin("claude")}
-                          >
-                            {providersStatus.clis.claude?.installed
-                              ? "Sign In Claude Code (claude login)"
-                              : "Claude CLI (not installed)"}
-                          </button>
-                          <button
-                            className="secondary"
-                            disabled={busy || !providersStatus.clis.codex?.installed}
-                            style={{ padding: "5px 10px", fontSize: "0.78rem" }}
-                            title="Run 'codex login' to sign in with your ChatGPT account"
-                            onClick={() => void handleLaunchCliLogin("codex")}
-                          >
-                            {providersStatus.clis.codex?.installed
-                              ? "Sign In Codex (codex login)"
-                              : "Codex CLI (not installed)"}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="section-label" style={{ marginBottom: 4 }}>Option 2: Connect via API Key (Direct REST API)</div>
-                      <div style={{ fontSize: "0.82rem", color: "var(--muted)", marginBottom: 8 }}>
-                        Paste only the keys you want to add or update (stored in <span className="mono">.env</span>, never displayed back). Leave a field blank to keep its existing value.
-                      </div>
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8 }}>
-                        <div>
-                          <div className="section-label">Claude / Anthropic Key</div>
-                          <input
-                            type="password"
-                            value={anthropicKey}
-                            placeholder={providersStatus.api_keys.anthropic ? "Configured (paste to replace)" : "sk-ant-..."}
-                            onChange={(e) => setAnthropicKey(e.target.value)}
-                          />
-                        </div>
-                        <div>
-                          <div className="section-label">Gemini API Key</div>
-                          <input
-                            type="password"
-                            value={geminiKey}
-                            placeholder={providersStatus.api_keys.gemini ? "Configured (paste to replace)" : "AIza... or AQ..."}
-                            onChange={(e) => setGeminiKey(e.target.value)}
-                          />
-                        </div>
-                        <div>
-                          <div className="section-label">OpenAI / OpenRouter / Ollama Key</div>
-                          <input
-                            type="password"
-                            value={openaiKey}
-                            placeholder={providersStatus.api_keys.openai ? "Configured (paste to replace)" : "sk-... or 'ollama'"}
-                            onChange={(e) => setOpenaiKey(e.target.value)}
-                          />
-                        </div>
-                        <div>
-                          <div className="section-label">OpenAI-Compatible Base URL (Optional)</div>
-                          <input
-                            value={openaiBaseUrl}
-                            placeholder="https://api.openai.com/v1 or http://localhost:11434/v1"
-                            onChange={(e) => setOpenaiBaseUrl(e.target.value)}
-                          />
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 10 }}>
-                        <button className="primary" disabled={busy} onClick={() => void handleSaveKeys()}>
-                          Save Keys to .env
-                        </button>
-                        {keysSavedMsg && (
-                          <span className="mono" style={{ color: "#86efac", fontSize: "0.8rem" }}>
-                            {keysSavedMsg}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {showLinkGuide && (
-                    <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
-                      <div className="section-label" style={{ marginBottom: 6 }}>Step-by-Step Guide to Link Each AI</div>
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(250px, 1fr))", gap: 8 }}>
-                        {AI_LINK_GUIDES.map((g) => (
-                          <div
-                            key={g.name}
-                            style={{
-                              background: "rgba(15, 23, 42, 0.55)",
-                              border: "1px solid var(--border)",
-                              borderRadius: 8,
-                              padding: 10,
-                            }}
-                          >
-                            <div style={{ fontWeight: 600, fontSize: "0.84rem", marginBottom: 4 }}>{g.name}</div>
-                            <div style={{ fontSize: "0.78rem", color: "var(--muted)", lineHeight: 1.45 }}>
-                              {g.steps}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
+              <ConnectPanel
+                status={providersStatus}
+                groups={modelGroups}
+                busy={busy}
+                onSaveKeys={handleSaveKeys}
+                onLaunchLogin={handleLaunchCliLogin}
+                onRefresh={refreshConnections}
+                message={keysSavedMsg}
+              />
 
               <div className="card" style={{ marginBottom: 14 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
@@ -1833,34 +1695,15 @@ export default function App() {
                 <p style={{ margin: "0 0 10px", color: "var(--muted)", fontSize: "0.84rem" }}>
                   Controls all Staff roles, separates file ownership boundaries, checks every Staff task, and runs the final cross-staff audit.
                 </p>
-                <div style={{ display: "grid", gridTemplateColumns: "140px 1fr 1fr", gap: 8 }}>
-                  <select
-                    value={team.leader.provider}
-                    onChange={(e) =>
-                      changeRoleProvider(team.leader, e.target.value as ProviderName)
-                    }
-                  >
-                    {PROVIDERS.map((p) => (
-                      <option key={p} value={p}>
-                        {p}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    list="model-suggestions"
-                    value={team.leader.model}
-                    placeholder="Model (e.g. gemini-3.5-flash)"
-                    onChange={(e) => updateRole(team.leader.id, { model: e.target.value })}
-                  />
-                  <input
-                    value={team.leader.cli_command}
-                    placeholder="CLI cmd (if provider=cli, e.g. claude)"
-                    onChange={(e) => updateRole(team.leader.id, { cli_command: e.target.value })}
-                  />
-                </div>
+                <ModelPicker
+                  value={team.leader}
+                  groups={modelGroups}
+                  disabled={busy}
+                  onChange={(c) => c && changeRoleModel(team.leader, c)}
+                />
                 {missingKeyForProvider(team.leader.provider, providersStatus, team.leader.cli_command) && (
                   <div className="mono" style={{ marginTop: 8, fontSize: "0.78rem", color: "#fbbf24" }}>
-                    Needs {missingKeyForProvider(team.leader.provider, providersStatus, team.leader.cli_command)} — click &ldquo;Connect AI Keys&rdquo; above to paste it, or switch provider.
+                    Needs {missingKeyForProvider(team.leader.provider, providersStatus, team.leader.cli_command)} — connect it in Step 1 above, or pick another model.
                   </div>
                 )}
 
@@ -1939,6 +1782,59 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="card" style={{ marginBottom: 14 }}>
+                <div className="section-label" style={{ margin: 0 }}>Optional: spend fewer tokens</div>
+                <div style={{ fontSize: "0.8rem", color: "var(--muted)", margin: "2px 0 10px" }}>
+                  Let the strongest model only plan and audit. A cheaper model can check each task and remember the project.
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 10 }}>
+                  <div>
+                    <div className="section-label">Reviewer (checks each task)</div>
+                    <ModelPicker
+                      value={team.reviewer ?? null}
+                      groups={modelGroups}
+                      disabled={busy}
+                      noneLabel="Off: the Leader reviews"
+                      onChange={(c) => setHelperRole("reviewer", c)}
+                    />
+                  </div>
+                  <div>
+                    <div className="section-label">Memory (project summary)</div>
+                    <ModelPicker
+                      value={team.memory ?? null}
+                      groups={modelGroups}
+                      disabled={busy}
+                      noneLabel="Off: built without an AI call"
+                      onChange={(c) => setHelperRole("memory", c)}
+                    />
+                  </div>
+                  <div>
+                    <div className="section-label">Max tokens per run (0 = no limit)</div>
+                    <input
+                      type="number"
+                      min={0}
+                      step={50000}
+                      value={team.max_run_tokens ?? 0}
+                      onChange={(e) => setTeam({ ...team, max_run_tokens: Math.max(0, Number(e.target.value) || 0) })}
+                      onBlur={() => void handleSaveTeam()}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
+                <div className="section-label" style={{ margin: 0 }}>Set every Staff to</div>
+                <div style={{ minWidth: 280 }}>
+                  <ModelPicker
+                    value={null}
+                    groups={modelGroups}
+                    disabled={busy}
+                    placeholder="Choose one model for all Staff…"
+                    onChange={(c) => c && setAllStaffModel(c)}
+                  />
+                </div>
+              </div>
+
               <div className="staff-grid">
                 {team.staff.map((staff) => (
                   <div key={staff.id} className="card">
@@ -1979,33 +1875,13 @@ export default function App() {
                     <p style={{ margin: "0 0 10px", color: "var(--muted)", fontSize: "0.82rem" }}>
                       {staff.description}
                     </p>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 8 }}>
-                      <div style={{ display: "grid", gridTemplateColumns: "110px 1fr", gap: 6 }}>
-                        <select
-                          value={staff.provider}
-                          onChange={(e) =>
-                            changeRoleProvider(staff, e.target.value as ProviderName)
-                          }
-                        >
-                          {PROVIDERS.map((p) => (
-                            <option key={p} value={p}>
-                              {p}
-                            </option>
-                          ))}
-                        </select>
-                        <input
-                          list="model-suggestions"
-                          value={staff.model}
-                          onChange={(e) => updateRole(staff.id, { model: e.target.value })}
-                        />
-                      </div>
-                      {staff.provider === "cli" && (
-                        <input
-                          value={staff.cli_command}
-                          placeholder="CLI command (claude | codex | gemini)"
-                          onChange={(e) => updateRole(staff.id, { cli_command: e.target.value })}
-                        />
-                      )}
+                    <div style={{ marginBottom: 8 }}>
+                      <ModelPicker
+                        value={staff}
+                        groups={modelGroups}
+                        disabled={busy}
+                        onChange={(c) => c && changeRoleModel(staff, c)}
+                      />
                     </div>
                     {testResults[staff.id] && (
                       <div
