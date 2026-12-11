@@ -359,6 +359,7 @@ def create_app(
             workspace_dir=ws,
             attachments=attachments,
             auto_approve=req.auto_approve,
+            deep_mode=req.deep_mode,
         )
 
         verify_cmd = req.verify_command or ""

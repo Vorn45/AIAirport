@@ -187,6 +187,8 @@ class GoalRun(BaseModel):
     team_name: str
     status: GoalStatus = GoalStatus.CREATED
     auto_approve: bool = True
+    deep_mode: bool = True
+    alignment_score: int = 0
     plan_summary: str = ""
     project_summary: dict[str, Any] = Field(default_factory=dict)
     goal_understanding: str = ""
@@ -210,3 +212,4 @@ class CreateGoalRequest(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list)
     clarify_if_unclear: bool = False
     auto_approve: bool = True
+    deep_mode: bool = True

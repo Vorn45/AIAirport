@@ -90,6 +90,7 @@ class Orchestrator:
         workspace_dir: str | Path,
         attachments: list[AttachmentRef] | None = None,
         auto_approve: bool = True,
+        deep_mode: bool = True,
     ) -> GoalRun:
         """Create and persist a new GoalRun."""
         run_id = f"run-{uuid.uuid4().hex[:8]}"
@@ -101,6 +102,7 @@ class Orchestrator:
             team_name=self.team.team_name,
             status=GoalStatus.CREATED,
             auto_approve=auto_approve,
+            deep_mode=deep_mode,
             attachments=list(attachments or []),
         )
         return self.store.save_run(run)
@@ -191,7 +193,22 @@ class Orchestrator:
             default_verify_command=default_cmd,
             workspace=workspace,
             attachments=run.attachments,
+            deep_mode=run.deep_mode,
         )
+        if leader.last_added_roles:
+            self.store.save_team_config(self.team)
+            for added_role in leader.last_added_roles:
+                self._emit(
+                    run,
+                    actor=self.team.leader.id,
+                    event_type="role_added",
+                    message=(
+                        f"Leader added new Staff role '{added_role.name}' ({added_role.id}) "
+                        f"owning {added_role.allowed_paths} to help solve this project goal."
+                    ),
+                    level="info",
+                    callback=callback,
+                )
         with self._state_lock:
             run.plan_summary = plan_summary
             run.tasks = tasks
@@ -284,12 +301,13 @@ class Orchestrator:
                             callback=callback,
                         )
 
+                    effective_steps = max(self.team.max_skill_steps, 10) if run.deep_mode else self.team.max_skill_steps
                     notes, changes = staff_agent.execute_task(
                         goal=run.goal,
                         task=task,
                         workspace=task_ws,
                         previous_feedback=feedback,
-                        max_skill_steps=self.team.max_skill_steps,
+                        max_skill_steps=effective_steps,
                         on_skill=_on_skill,
                         attachments=run.attachments,
                     )
@@ -544,7 +562,12 @@ class Orchestrator:
             leader = LeaderAgent(self.team)
 
             final_cmd = verify_command or self.team.default_verify_command
-            max_global_rounds = max(1, self.team.max_review_rounds + 1)
+            max_global_rounds = (
+                max(self.team.max_review_rounds, 4) + 1
+                if run.deep_mode
+                else max(1, self.team.max_review_rounds + 1)
+            )
+            target_alignment = 99 if run.deep_mode else 80
             all_approved = False
             final_check_ok = True
             final_check_error = ""
@@ -591,14 +614,18 @@ class Orchestrator:
                     run.goal,
                     run.tasks,
                     final_check_error=final_check_error,
+                    target_alignment=target_alignment,
                 )
+                run.alignment_score = int(audit.get("alignment_score", 99))
                 audit_ok = bool(audit.get("approved", True)) and final_check_ok
                 audit_note = str(audit.get("summary", ""))
                 self._emit(
                     run,
                     actor=self.team.leader.id,
                     event_type="leader_final_audit",
-                    message=f"Leader final check across all staff: {audit_note}",
+                    message=(
+                        f"Leader final check ({run.alignment_score}% goal alignment): {audit_note}"
+                    ),
                     level="success" if audit_ok else "error",
                     callback=callback,
                 )

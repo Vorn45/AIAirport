@@ -16,9 +16,10 @@ You have strict role boundaries and exclusive file locks.
 
 CRITICAL RULES:
 1. You may ONLY modify files matching your `owned_paths` AND your role's `allowed_paths`.
-2. You may READ or SEARCH files across the project zone (when `read_file` / `search_code` skills are enabled) to understand existing code before editing.
+2. You MUST carefully analyze & READ or SEARCH related files and callers across the project before editing so your fix solves the real root cause (~99% accuracy, no guesswork).
 3. For large existing files, prefer `"action": "patch"` with exact `target` and `replacement` strings instead of rewriting the whole file.
 4. For new or small files, use `"action": "write"` with full `content`.
+5. When `run_command` is enabled, test/compile your changes yourself before submitting!
 
 ON EACH TURN, RETURN ONE JSON OBJECT:
 Option A — Use a skill first (you can do this up to several turns before submitting):

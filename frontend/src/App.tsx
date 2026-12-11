@@ -266,6 +266,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [clarifyFirst, setClarifyFirst] = useState(false);
   const [autoApprove, setAutoApprove] = useState(true);
+  const [deepMode, setDeepMode] = useState(true);
   const [clarifyAnswer, setClarifyAnswer] = useState("");
   const [bossNote, setBossNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -343,6 +344,7 @@ export default function App() {
       });
       void api.listLocks().then(setLocks);
       void api.getPerformance().then(setPerformance);
+      void api.getTeam().then(setTeam);
     }, 750);
     return () => window.clearInterval(timer);
   }, [selectedRun?.id, selectedRun?.status, selectedTaskId]);
@@ -401,6 +403,7 @@ export default function App() {
         attachment_ids: customGoal ? [] : attachments.map((a) => a.id),
         clarify_if_unclear: customGoal || autoApprove ? false : clarifyFirst,
         auto_approve: customGoal ? true : autoApprove,
+        deep_mode: customGoal ? true : deepMode,
       });
       setRuns((prev) => [created, ...prev]);
       setSelectedRunId(created.id);
@@ -1066,6 +1069,14 @@ export default function App() {
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                      {selectedRun.alignment_score !== undefined && selectedRun.alignment_score > 0 && (
+                        <span
+                          className={`cli-pill mono ${selectedRun.alignment_score >= 99 ? "ok" : ""}`}
+                          title="Leader verification score against 100% of human goal requirements"
+                        >
+                          Alignment: {selectedRun.alignment_score}%
+                        </span>
+                      )}
                       <span className={`badge ${selectedRun.status}`}>{selectedRun.status}</span>
                       {selectedRun.status === "planning" && selectedRun.tasks.length > 0 && (
                         <button
@@ -2193,12 +2204,25 @@ export default function App() {
                 />
                 Auto-Approve
               </label>
+              <label
+                title="Deep Root-Cause Mode: Leader scans deeper, auto-adds specialist Staff roles if needed, and loops fixes until 99% aligned with your goal"
+                style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "0.78rem", whiteSpace: "nowrap", cursor: "pointer" }}
+              >
+                <input
+                  type="checkbox"
+                  autoComplete="off"
+                  style={{ width: "auto" }}
+                  checked={deepMode}
+                  onChange={(e) => setDeepMode(e.target.checked)}
+                />
+                Deep 99%
+              </label>
             </div>
             <button
-              className="secondary"
-              disabled={busy || !goal.trim()}
-              onClick={() => void handleLaunch(true)}
-            >
+                className="secondary"
+                disabled={busy || !goal.trim()}
+                onClick={() => void handleLaunch(true)}
+              >
               Plan Only
             </button>
             <button

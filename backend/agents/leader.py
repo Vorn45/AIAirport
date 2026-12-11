@@ -42,32 +42,42 @@ Return JSON matching this exact schema:
 }"""
 
 
-LEADER_PLAN_SYSTEM = """You are the Leader (Tech Lead) of a structured software engineering team.
-Your job is to break ONE goal into clear, non-overlapping tasks assigned to your Staff roles.
+LEADER_PLAN_SYSTEM = """You are the Leader (Tech Lead) of a structured software engineering team handling potentially large codebases and complex bugs or features.
+First thoroughly scan/read the relevant files (`read_file`, `search_code`, `analyze_project`) to find the exact root cause and all impacted modules, then decompose the goal into conflict-free Staff tasks.
 
 STRICT RULES TO PREVENT WORK CONFLICTS:
-1. Every task MUST be assigned to an existing staff role id.
+1. Assign tasks to existing `STAFF ROLES`, OR if existing roles do not cover part of this big project / error or need extra specialist help, define new non-overlapping roles in `"new_roles"` and assign tasks to them!
 2. Every task MUST declare explicit `owned_paths` (file paths or globs) that fit INSIDE that role's `allowed_paths` and NEVER touch its `denied_paths`.
-3. NO TWO TASKS may have overlapping `owned_paths`. Staff roles must never edit each other's files.
+3. NO TWO TASKS (and no two `new_roles`) may have overlapping paths. Staff roles must never edit each other's files.
 4. Use `depends_on` (list of task ids) when one task needs another task's files first (for example, QA tests depending on Backend code).
 5. ALWAYS match the project's EXISTING language & tech stack from `DETECTED PROJECT STACK` and `EXISTING WORKSPACE FILES` (e.g., Java/Spring, JavaScript/TypeScript/Node/Vue/React, Go, C#, PHP, Rust, Python). Do NOT default to Python unless the project is Python or the user asked for Python.
-6. For `verify_command`, scope implementation tasks (`backend_dev`, `frontend_dev`) to checking ONLY their own files (e.g., `python -m py_compile app/core.py` or `npx tsc --noEmit`) — NEVER run the full `pytest` / test suite on a `backend_dev` or `frontend_dev` task if `qa_engineer` still needs to update/fix tests in a downstream task! Put `pytest` / `npm test` on the `qa_engineer` task instead.
+6. For `verify_command`, scope implementation tasks to checking ONLY their own files (e.g., `python -m py_compile app/core.py` or `npx tsc --noEmit`) — NEVER run the full `pytest` / test suite on an implementation task if `qa_engineer` still needs to update/fix tests downstream! Put full test runs on the QA/test task.
 
-If you need to inspect existing files first, you may call a read skill:
+If you need to inspect existing files or trace errors first, call a read skill before finalizing your plan:
+  {"action": "analyze_project"}
   {"action": "read_file", "path": "relative/path", "start_line": 1, "end_line": 150}
   {"action": "search_code", "query": "text"}
 
 Otherwise return the task plan JSON matching this exact schema:
 {
-  "plan_summary": "short summary",
+  "plan_summary": "root-cause analysis + high-accuracy plan summary",
+  "new_roles": [
+    {
+      "id": "optional_new_role_id",
+      "name": "Optional Specialist Name",
+      "description": "What this added Staff role owns",
+      "allowed_paths": ["uncovered_dir/**"],
+      "denied_paths": ["tests/**"]
+    }
+  ],
   "tasks": [
     {
       "id": "task-short-slug",
       "title": "short imperative title",
-      "description": "detailed instructions for the staff agent",
-      "assigned_role_id": "one of the staff role ids",
+      "description": "detailed root-cause fix / feature instructions for the staff agent",
+      "assigned_role_id": "staff role id (existing or from new_roles)",
       "owned_paths": ["src/module.ext"],
-      "acceptance_criteria": ["criterion 1"],
+      "acceptance_criteria": ["specific human-intent criterion 1"],
       "verify_command": "optional shell command to verify this task",
       "depends_on": []
     }
@@ -92,12 +102,15 @@ Return JSON matching this exact schema:
 }"""
 
 LEADER_FINAL_AUDIT_SYSTEM = """You are the Leader (Tech Lead) performing the FINAL end-to-end check across ALL Staff deliverables before approving the entire GoalRun.
-Verify that all Staff tasks work together consistently, pass final verification, and satisfy the original human goal with no missing integration pieces.
-If ANYTHING is still wrong or incomplete, set `approved: false`, pick the `fix_task_id` of the Staff task that should correct it, and write clear `fix_instructions` for that Staff member so they can fix it in a loop until correct.
+Deeply analyze EVERY requirement in ORIGINAL GOAL against all Staff deliverables, changed files, and verification results.
+Score how accurately the team solved what the human actually wants (`alignment_score`: 0 to 100).
+If ANYTHING is still wrong, incomplete, untested, or `alignment_score` is below the required target (e.g. 99%), set `approved: false`, list `missing_requirements`, pick the `fix_task_id` of the Staff task that should correct it, and write clear `fix_instructions` so they loop until ~99-100% accurate.
 
 Return JSON matching this exact schema:
 {
   "approved": true,
+  "alignment_score": 99,
+  "missing_requirements": [],
   "summary": "concise final audit summary across all staff deliverables",
   "fix_task_id": "",
   "fix_instructions": ""
@@ -166,12 +179,79 @@ def _validate_plan(tasks: list[AgentTask], team: TeamConfig) -> None:
                         )
 
 
+DEFAULT_STAFF_SKILLS = [
+    "analyze_project",
+    "read_file",
+    "search_code",
+    "patch_file",
+    "write_file",
+    "run_command",
+]
+
+
+def _sanitize_staff_role(
+    item: dict[str, Any],
+    fallback_id: str,
+    team: TeamConfig,
+    claimed_patterns: list[str],
+    seen_ids: set[str],
+) -> AgentRole | None:
+    """Build a conflict-free Staff AgentRole from model output, inheriting team AI link."""
+    rid = re.sub(r"[^a-z0-9_]", "_", str(item.get("id", fallback_id)).strip().lower()).strip("_")
+    if not rid or rid in seen_ids:
+        rid = fallback_id
+    if rid in seen_ids:
+        return None
+    seen_ids.add(rid)
+
+    fallback_template = team.staff[0] if team.staff else team.leader
+    existing = team.get_role(rid)
+    base_role = existing if existing and existing.role_type == RoleType.STAFF else fallback_template
+
+    raw_allowed = [
+        str(p).strip()
+        for p in item.get("allowed_paths", [])
+        if str(p).strip() and str(p).strip() != "**"
+    ]
+    safe_allowed: list[str] = []
+    for pat in raw_allowed:
+        if not any(patterns_overlap(pat, prev) for prev in claimed_patterns):
+            safe_allowed.append(pat)
+            claimed_patterns.append(pat)
+    if not safe_allowed:
+        fallback_pat = f"{rid}/**"
+        safe_allowed = [fallback_pat]
+        claimed_patterns.append(fallback_pat)
+
+    raw_denied = [str(p).strip() for p in item.get("denied_paths", []) if str(p).strip()]
+    valid_skills = set(DEFAULT_STAFF_SKILLS)
+    raw_skills = [
+        str(s).strip()
+        for s in item.get("skills", DEFAULT_STAFF_SKILLS)
+        if str(s).strip() in valid_skills
+    ]
+    return AgentRole(
+        id=rid,
+        name=str(item.get("name") or rid.replace("_", " ").title()),
+        role_type=RoleType.STAFF,
+        provider=base_role.provider,
+        model=base_role.model,
+        cli_command=base_role.cli_command,
+        description=str(item.get("description") or f"Project role owning {', '.join(safe_allowed)}"),
+        allowed_paths=safe_allowed,
+        denied_paths=raw_denied,
+        skills=raw_skills or list(DEFAULT_STAFF_SKILLS),
+        can_write_files=True,
+    )
+
+
 class LeaderAgent:
     """Plans goals into scoped Staff tasks and runs the final review gate."""
 
     def __init__(self, team: TeamConfig) -> None:
         self.team = team
         self.provider = create_provider(team.leader)
+        self.last_added_roles: list[AgentRole] = []
 
     def understand_goal(
         self,
@@ -223,8 +303,10 @@ class LeaderAgent:
         default_verify_command: str = "",
         workspace: WorkspaceManager | None = None,
         attachments: list[AttachmentRef] | None = None,
+        deep_mode: bool = True,
     ) -> tuple[str, list[AgentTask]]:
-        """Ask the Leader model to produce a conflict-free task plan, retrying once if invalid."""
+        """Ask the Leader model to analyze files, expand roles if needed, and build a conflict-free plan."""
+        self.last_added_roles = []
         staff_summary = [
             {
                 "id": s.id,
@@ -274,13 +356,14 @@ class LeaderAgent:
 
         skill_history: list[dict[str, Any]] = []
         if workspace is not None:
-            for _ in range(min(3, self.team.max_skill_steps)):
+            pre_read_budget = max(5, min(8, self.team.max_skill_steps)) if deep_mode else min(3, self.team.max_skill_steps)
+            for _ in range(pre_read_budget):
                 plan_prompt = base_prompt
                 if skill_history:
                     plan_prompt += f"\nFILES INSPECTED:\n{json.dumps(skill_history, indent=2)}\n"
                 probe = self.provider.complete_json(LEADER_PLAN_SYSTEM, plan_prompt, context=ctx)
                 action = str(probe.get("action", "")).lower()
-                if action in {"read_file", "search_code", "list_files"} and "tasks" not in probe:
+                if action in {"analyze_project", "read_file", "search_code", "list_files"} and "tasks" not in probe:
                     obs = run_read_skill(self.team.leader, workspace, probe)
                     skill_history.append({"call": probe, "result": obs})
                     continue
@@ -306,6 +389,20 @@ class LeaderAgent:
                         "Fix the role assignments or owned_paths so there are ZERO overlaps or boundary violations."
                     )
                 raw = self.provider.complete_json(LEADER_PLAN_SYSTEM, prompt, context=ctx)
+
+            # Register any dynamic specialist Staff roles Leader added to help on big projects
+            raw_new_roles = raw.get("new_roles", [])
+            if isinstance(raw_new_roles, list) and raw_new_roles:
+                claimed = [p for s in self.team.staff for p in s.allowed_paths]
+                seen = {self.team.leader.id, *(s.id for s in self.team.staff)}
+                for idx, nr in enumerate(raw_new_roles[:4], start=1):
+                    if not isinstance(nr, dict):
+                        continue
+                    added = _sanitize_staff_role(nr, f"helper_{idx}", self.team, claimed, seen)
+                    if added is not None:
+                        self.team.staff.append(added)
+                        self.last_added_roles.append(added)
+
             plan_summary = str(raw.get("plan_summary", "Leader plan created."))
             raw_tasks = raw.get("tasks", [])
             if not isinstance(raw_tasks, list) or not raw_tasks:
@@ -412,8 +509,9 @@ class LeaderAgent:
         goal: str,
         tasks: list[AgentTask],
         final_check_error: str = "",
+        target_alignment: int = 99,
     ) -> dict[str, Any]:
-        """Run a final Leader audit checking all Staff deliverables together against the goal."""
+        """Run a final Leader audit checking all Staff deliverables against human goal alignment."""
         summary_rows = [
             {
                 "id": t.id,
@@ -428,6 +526,7 @@ class LeaderAgent:
         ]
         prompt = (
             f"ORIGINAL GOAL:\n{goal}\n\n"
+            f"REQUIRED ALIGNMENT SCORE: {target_alignment}%\n"
             + (f"FINAL VERIFICATION FAILURE:\n{final_check_error}\n\n" if final_check_error else "")
             + f"ALL STAFF DELIVERABLES ({len(tasks)} tasks):\n"
             + f"{json.dumps(summary_rows, indent=2)}\n"
@@ -437,14 +536,44 @@ class LeaderAgent:
             "goal": goal,
             "tasks": summary_rows,
             "final_check_error": final_check_error,
+            "target_alignment": target_alignment,
         }
         raw = self.provider.complete_json(LEADER_FINAL_AUDIT_SYSTEM, prompt, context=ctx)
-        approved = bool(raw.get("approved", True)) and not bool(final_check_error)
+        raw_score = raw.get("alignment_score")
+        try:
+            score = int(raw_score) if raw_score is not None else (40 if final_check_error else 99)
+        except (TypeError, ValueError):
+            score = 40 if final_check_error else 99
+        score = max(0, min(100, score))
+
+        raw_missing = raw.get("missing_requirements", [])
+        missing = (
+            [str(m).strip() for m in raw_missing if str(m).strip()]
+            if isinstance(raw_missing, list)
+            else []
+        )
+        approved = (
+            bool(raw.get("approved", True))
+            and not bool(final_check_error)
+            and score >= target_alignment
+            and len(missing) == 0
+        )
+        fix_instructions = str(raw.get("fix_instructions") or "").strip()
+        if not approved and not fix_instructions:
+            if missing:
+                fix_instructions = "Complete missing requirements: " + "; ".join(missing)
+            elif final_check_error:
+                fix_instructions = final_check_error
+            else:
+                fix_instructions = f"Raise implementation quality & test accuracy from {score}% to {target_alignment}%+."
+
         return {
             "approved": approved,
+            "alignment_score": score,
+            "missing_requirements": missing,
             "summary": str(raw.get("summary") or final_check_error or "Leader completed cross-staff audit."),
             "fix_task_id": str(raw.get("fix_task_id") or ""),
-            "fix_instructions": str(raw.get("fix_instructions") or final_check_error or ""),
+            "fix_instructions": fix_instructions,
         }
 
     def learn_and_design_roles(self, workspace: WorkspaceManager) -> dict[str, Any]:
@@ -462,17 +591,6 @@ class LeaderAgent:
         }
         raw = self.provider.complete_json(LEADER_LEARN_ROLES_SYSTEM, prompt, context=ctx)
 
-        fallback_template = self.team.staff[0] if self.team.staff else self.team.leader
-        default_skills = [
-            "analyze_project",
-            "read_file",
-            "search_code",
-            "patch_file",
-            "write_file",
-            "run_command",
-        ]
-        valid_skills = set(default_skills)
-
         raw_staff = raw.get("staff", [])
         if not isinstance(raw_staff, list) or not raw_staff:
             raw_staff = []
@@ -485,55 +603,11 @@ class LeaderAgent:
         for idx, item in enumerate(raw_staff[:6], start=1):
             if not isinstance(item, dict):
                 continue
-            rid = re.sub(r"[^a-z0-9_]", "_", str(item.get("id", f"staff_{idx}")).strip().lower()).strip("_")
-            if not rid or rid in seen_ids:
-                rid = f"role_{idx}"
-            if rid in seen_ids:
+            role = _sanitize_staff_role(item, f"staff_{idx}", self.team, claimed_patterns, seen_ids)
+            if role is None:
                 continue
-            seen_ids.add(rid)
-
-            existing = self.team.get_role(rid)
-            base_role = existing if existing and existing.role_type == RoleType.STAFF else fallback_template
-
-            raw_allowed = [
-                str(p).strip()
-                for p in item.get("allowed_paths", [])
-                if str(p).strip() and str(p).strip() != "**"
-            ]
-            # Filter patterns that overlap previously claimed Staff lanes
-            safe_allowed: list[str] = []
-            for pat in raw_allowed:
-                if not any(patterns_overlap(pat, prev) for prev in claimed_patterns):
-                    safe_allowed.append(pat)
-                    claimed_patterns.append(pat)
-            if not safe_allowed:
-                fallback_pat = f"{rid}/**"
-                safe_allowed = [fallback_pat]
-                claimed_patterns.append(fallback_pat)
-
-            raw_denied = [str(p).strip() for p in item.get("denied_paths", []) if str(p).strip()]
-            raw_skills = [
-                str(s).strip()
-                for s in item.get("skills", default_skills)
-                if str(s).strip() in valid_skills
-            ]
-            skills = raw_skills or default_skills
-
-            role = AgentRole(
-                id=rid,
-                name=str(item.get("name") or rid.replace("_", " ").title()),
-                role_type=RoleType.STAFF,
-                provider=base_role.provider,
-                model=base_role.model,
-                cli_command=base_role.cli_command,
-                description=str(item.get("description") or f"Project role owning {', '.join(safe_allowed)}"),
-                allowed_paths=safe_allowed,
-                denied_paths=raw_denied,
-                skills=skills,
-                can_write_files=True,
-            )
             designed_roles.append(role)
-            rationales[rid] = str(item.get("rationale") or role.description)
+            rationales[role.id] = str(item.get("rationale") or role.description)
 
         if not designed_roles:
             designed_roles = list(self.team.staff)

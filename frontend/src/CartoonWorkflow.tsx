@@ -400,7 +400,16 @@ export default function CartoonWorkflow({
             Live animated company floor showing Leader &amp; Staff in action.
           </div>
         </div>
-        {run && <span className={`badge ${run.status}`}>{run.status}</span>}
+        {run && (
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {run.alignment_score !== undefined && run.alignment_score > 0 && (
+              <span className={`cli-pill mono ${run.alignment_score >= 99 ? "ok" : ""}`}>
+                {run.alignment_score}%
+              </span>
+            )}
+            <span className={`badge ${run.status}`}>{run.status}</span>
+          </div>
+        )}
       </div>
 
       {/* Stage progress ribbon */}

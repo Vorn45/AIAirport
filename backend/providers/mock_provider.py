@@ -227,6 +227,8 @@ class MockProvider(LLMProvider):
             target_id = str(tasks[-1].get("id", "")) if tasks else ""
             return {
                 "approved": False,
+                "alignment_score": 45,
+                "missing_requirements": [final_err],
                 "summary": f"Final verification needs correction: {final_err}",
                 "fix_task_id": target_id,
                 "fix_instructions": f"Fix the codebase so the final verification check succeeds: {final_err}",
@@ -234,7 +236,9 @@ class MockProvider(LLMProvider):
         roles = sorted({str(t.get("assigned_role_id", "")) for t in tasks if t.get("assigned_role_id")})
         return {
             "approved": True,
-            "summary": f"Leader checked all {len(tasks)} staff task(s) across roles {roles} and confirmed full-goal integration.",
+            "alignment_score": 99,
+            "missing_requirements": [],
+            "summary": f"Leader checked all {len(tasks)} staff task(s) across roles {roles} and confirmed 99% human-goal alignment.",
             "fix_task_id": "",
             "fix_instructions": "",
         }

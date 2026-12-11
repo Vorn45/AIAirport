@@ -284,16 +284,18 @@ def test_leader_final_audit_loops_staff_until_approved(tmp_path, monkeypatch):
     audit_calls = {"count": 0}
     orig_audit = LeaderAgent.audit_goal
 
-    def _flaky_audit(self, goal, tasks, final_check_error=""):
+    def _flaky_audit(self, goal, tasks, final_check_error="", target_alignment=99):
         audit_calls["count"] += 1
         if audit_calls["count"] == 1:
             return {
                 "approved": False,
+                "alignment_score": 65,
+                "missing_requirements": ["Integration glue"],
                 "summary": "Missing integration glue in backend.",
                 "fix_task_id": tasks[0].id,
                 "fix_instructions": "Update module so integration passes.",
             }
-        return orig_audit(self, goal, tasks, final_check_error=final_check_error)
+        return orig_audit(self, goal, tasks, final_check_error=final_check_error, target_alignment=target_alignment)
 
     monkeypatch.setattr(LeaderAgent, "audit_goal", _flaky_audit)
     finished = orch.execute_run(run)
@@ -304,3 +306,66 @@ def test_leader_final_audit_loops_staff_until_approved(tmp_path, monkeypatch):
     assert finished.tasks[0].attempts >= 2
     assert len(finished.tasks[0].review_history) >= 2
     assert any(r.next_steps for r in finished.tasks[0].review_history)
+
+
+def test_leader_plan_can_add_specialist_role_and_audit_99_percent(tmp_path, monkeypatch):
+    from backend.agents.leader import LeaderAgent
+
+    ws_dir = tmp_path / "ws_dynamic_role"
+    state_dir = tmp_path / "state_dynamic_role"
+    team = default_team_config()
+    store = StateStore(state_dir)
+    orch = Orchestrator(team=team, store=store)
+
+    run = orch.create_run(goal="Fix billing database bug and test", workspace_dir=ws_dir, deep_mode=True)
+
+    # Mock Leader plan returning a dynamically created specialist role 'db_dev'
+    class _PlanProvider:
+        def __init__(self, real_provider):
+            self._real = real_provider
+
+        def complete_json(self, system_prompt, user_prompt, context=None):
+            phase = (context or {}).get("phase", "")
+            if phase == "leader_plan":
+                return {
+                    "plan_summary": "Add db_dev specialist to fix billing SQL schema",
+                    "new_roles": [
+                        {
+                            "id": "db_dev",
+                            "name": "Database Specialist",
+                            "description": "Owns SQL migrations and schema fixes",
+                            "allowed_paths": ["migrations/**"],
+                            "denied_paths": ["tests/**"],
+                        }
+                    ],
+                    "tasks": [
+                        {
+                            "id": "task-db",
+                            "title": "Fix billing migration",
+                            "description": "Create migration fix",
+                            "assigned_role_id": "db_dev",
+                            "owned_paths": ["migrations/001.sql"],
+                            "acceptance_criteria": ["SQL file valid"],
+                            "verify_command": "",
+                            "depends_on": [],
+                        }
+                    ],
+                }
+            return self._real.complete_json(system_prompt, user_prompt, context=context)
+
+    def _patched_leader(t, wrapper_cls):
+        inst = LeaderAgent(t)
+        inst.provider = wrapper_cls(inst.provider)
+        return inst
+
+    monkeypatch.setattr(
+        "backend.agents.orchestrator.LeaderAgent",
+        lambda t: _patched_leader(t, _PlanProvider),
+    )
+
+    finished = orch.execute_run(run)
+    assert finished.status == GoalStatus.COMPLETED
+    assert finished.alignment_score >= 99
+    assert any(s.id == "db_dev" for s in team.staff)
+    assert any(e.event_type == "role_added" for e in finished.events)
+    assert (ws_dir / "migrations" / "001.sql").exists()

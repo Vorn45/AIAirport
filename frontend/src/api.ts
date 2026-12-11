@@ -102,6 +102,8 @@ export interface GoalRun {
   team_name: string;
   status: string;
   auto_approve: boolean;
+  deep_mode?: boolean;
+  alignment_score?: number;
   plan_summary: string;
   project_summary: {
     purpose?: string;
@@ -265,6 +267,7 @@ export const api = {
     attachment_ids?: string[];
     clarify_if_unclear?: boolean;
     auto_approve?: boolean;
+    deep_mode?: boolean;
   }) => request<GoalRun>("/api/runs", { method: "POST", body: JSON.stringify(payload) }),
   approveAllRun: (id: string) =>
     request<GoalRun>(`/api/runs/${id}/approve-all`, { method: "POST" }),
