@@ -30,6 +30,16 @@ class MockProvider(LLMProvider):
             return self._mock_final_audit(ctx)
         if phase == "leader_learn_roles":
             return self._mock_learn_roles(ctx)
+        if phase == "staff_meeting":
+            role_id = ctx.get("role_id", "staff")
+            return {
+                "can_help": True,
+                "root_cause": "Task scope is too large for one report.",
+                "offer": f"{role_id} can take one small checkpoint.",
+                "paths": [],
+            }
+        if phase == "leader_recover":
+            return self._mock_recover(ctx)
         if phase == "memory_digest":
             proj = ctx.get("project_object") or {}
             return {"digest": f"Mock memory: {proj.get('file_count', 0)} files, stack {proj.get('stack', [])}."}
@@ -142,6 +152,45 @@ class MockProvider(LLMProvider):
         return {
             "plan_summary": f"Leader decomposed goal into {len(tasks)} non-overlapping role tasks.",
             "tasks": tasks,
+        }
+
+    def _mock_recover(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        task = ctx.get("task", {})
+        if "ENVBLOCK" in str(task.get("description", "")):
+            return {"diagnosis": "Workspace is wrong.", "give_up": True, "reason": "Environmental: wrong folder."}
+        owned = list(task.get("owned_paths") or ["work/output.txt"])
+        keys = ctx.get("model_keys") or []
+        return {
+            "diagnosis": "Task too big; split into checkpoints.",
+            "give_up": False,
+            "new_roles": [
+                {
+                    "id": "recovery_helper",
+                    "name": "Recovery Helper",
+                    "description": "Owns the extra notes created during recovery.",
+                    "allowed_paths": ["recovery_extra/**"],
+                    "model": keys[0] if keys else "",
+                }
+            ],
+            "checkpoints": [
+                {
+                    "id": "a",
+                    "title": f"Part 1 of {task.get('title', 'task')}",
+                    "description": "First small step.",
+                    "assigned_role_id": task.get("assigned_role_id"),
+                    "owned_paths": owned[:1],
+                    "acceptance_criteria": ["File written"],
+                },
+                {
+                    "id": "b",
+                    "title": "Notes checkpoint",
+                    "description": "Write the notes.",
+                    "assigned_role_id": "recovery_helper",
+                    "owned_paths": ["recovery_extra/NOTES.md"],
+                    "acceptance_criteria": ["Notes written"],
+                    "depends_on": ["a"],
+                },
+            ],
         }
 
     def _mock_execute(self, ctx: dict[str, Any]) -> dict[str, Any]:

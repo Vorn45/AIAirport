@@ -355,6 +355,7 @@ button:disabled {
   background: var(--accent-soft);
 }
 
+.badge.replaced,
 .badge.changes_requested,
 .badge.awaiting_approval,
 .badge.needs_clarification {

@@ -28,6 +28,7 @@ Option A — Use a skill first (you can do this up to several turns before submi
   {"action": "list_files", "prefix": "optional/folder"}
   {"action": "search_code", "query": "symbol_or_text", "prefix": "optional/folder"}
   {"action": "read_file", "path": "relative/path.ext", "start_line": 1, "end_line": 150}
+  {"action": "read_files", "paths": ["a/one.ext", "b/two.ext"]}   <- up to 5 files in ONE turn (preferred, much faster)
   {"action": "run_command", "command": "shell command to run/test code inside workspace"}
 
 Option B — Submit your file changes:
@@ -87,7 +88,12 @@ def compact_history(history: list[dict[str, Any]], owned_paths: list[str]) -> li
                 "note": "full project object omitted: see PROJECT OBJECT in the prompt",
             }
         elif idx < cutoff:
-            keep = action == "read_file" and _is_owned(str(call.get("path", "")), owned_paths)
+            if action == "read_file":
+                keep = _is_owned(str(call.get("path", "")), owned_paths)
+            elif action == "read_files":
+                keep = any(_is_owned(str(p), owned_paths) for p in call.get("paths") or [])
+            else:
+                keep = False
             if not keep:
                 text = json.dumps(result)
                 if len(text) > OLD_OBSERVATION_CHARS:
@@ -174,6 +180,7 @@ class StaffAgent:
 
         ctx: dict[str, Any] = {
             "phase": "staff_execute",
+            "workspace_dir": str(workspace.root),
             "goal": goal,
             "role": self.role.model_dump(mode="json"),
             "task": task.model_dump(mode="json"),
@@ -202,6 +209,7 @@ class StaffAgent:
             if action in {
                 "analyze_project",
                 "read_file",
+                "read_files",
                 "search_code",
                 "list_files",
                 "run_command",
@@ -217,7 +225,13 @@ class StaffAgent:
                             f"run_command('{check.command}') -> exit {check.exit_code}",
                         )
                 elif on_skill:
-                    target_desc = raw.get("path") or raw.get("query") or raw.get("prefix") or "*"
+                    target_desc = (
+                        raw.get("path")
+                        or ", ".join(map(str, raw.get("paths") or []))
+                        or raw.get("query")
+                        or raw.get("prefix")
+                        or "*"
+                    )
                     on_skill(action, f"{action}({target_desc})")
                 continue
             break

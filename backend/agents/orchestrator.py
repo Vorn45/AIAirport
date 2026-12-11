@@ -9,6 +9,7 @@ from typing import Callable
 import uuid
 
 from backend.agents.leader import LeaderAgent
+from backend.agents.recovery import RecoveryCoordinator
 from backend.agents.staff import StaffAgent
 from backend.control.conflict_guard import (
     BoundaryViolationError,
@@ -22,6 +23,7 @@ from backend.control.usage import BudgetExceeded, UsageTracker
 from backend.control.verifier import Verifier
 from backend.control.workspace import WorkspaceManager
 from backend.models import (
+    DONE_TASK_STATUSES,
     AgentTask,
     AttachmentRef,
     EventLog,
@@ -70,10 +72,13 @@ class Orchestrator:
         self.budget_hit = False
         self.usage = UsageTracker(team.max_run_tokens)
         self.memory = ProjectMemory()
+        self.catalog_fn = None  # model catalog used when the Leader picks a model for a new Staff role
 
-    def _new_leader(self) -> LeaderAgent:
+    def _new_leader(self, run: GoalRun | None = None) -> LeaderAgent:
         leader = LeaderAgent(self.team)
         leader.bind(self.usage, self.memory)
+        if run is not None:
+            leader.workspace_dir = run.workspace_dir
         return leader
 
     def cancel(self) -> None:
@@ -190,7 +195,7 @@ class Orchestrator:
     ) -> bool:
         """Analyze the Project Object and clarify unclear goals with the human. Returns True if ready to proceed."""
         workspace = WorkspaceManager(run.workspace_dir, self.guard)
-        leader = self._new_leader()
+        leader = self._new_leader(run)
         self._emit(
             run,
             actor=self.team.leader.id,
@@ -249,7 +254,7 @@ class Orchestrator:
             return run
 
         workspace = WorkspaceManager(run.workspace_dir, self.guard)
-        leader = self._new_leader()
+        leader = self._new_leader(run)
 
         run.status = GoalStatus.PLANNING
         self._emit(
@@ -289,6 +294,21 @@ class Orchestrator:
             run.tasks = tasks
             self.store.save_run(run)
 
+        if not tasks and leader.last_answer:
+            # A question/report goal: the Leader already answered it, so no Staff work (saves tokens and time).
+            with self._state_lock:
+                run.final_summary = leader.last_answer
+                run.status = GoalStatus.COMPLETED
+            self._emit(
+                run,
+                actor=self.team.leader.id,
+                event_type="goal_answered",
+                message="Goal was a question: the Leader answered directly, no Staff tasks needed.",
+                level="success",
+                callback=callback,
+            )
+            return run
+
         self._emit(
             run,
             actor=self.team.leader.id,
@@ -298,6 +318,103 @@ class Orchestrator:
             callback=callback,
         )
         return run
+
+    def _recover_task(
+        self,
+        run: GoalRun,
+        task: AgentTask,
+        leader: LeaderAgent,
+        callback: EventCallback | None = None,
+    ) -> bool:
+        """Staff keeps failing: hold a meeting, split into checkpoints, create Staff if needed.
+
+        Returns True when the task was replaced by checkpoints, False when recovery gave up.
+        """
+        self._emit(
+            run,
+            actor=self.team.leader.id,
+            event_type="recovery_started",
+            message=(
+                f"'{task.title}' was rejected {len(task.review_history)} time(s). "
+                + ("Leader is calling a Staff meeting, then will split it into checkpoints."
+                   if self.team.recovery_meeting else "Leader is splitting it into checkpoints.")
+            ),
+            level="warn",
+            task_id=task.id,
+            callback=callback,
+        )
+        coordinator = RecoveryCoordinator(self.team, leader, self.usage, self.catalog_fn)
+        with self._state_lock:
+            others = [t for t in run.tasks if t.id != task.id]
+        outcome = coordinator.plan_recovery(run.goal, task, others, self.team.recovery_meeting)
+
+        if outcome.meeting:
+            gist = "; ".join(f"{m['role']}: {m['offer'] or m['root_cause']}"[:140] for m in outcome.meeting if m["can_help"] or m["offer"])
+            self._emit(
+                run,
+                actor=self.team.leader.id,
+                event_type="staff_meeting",
+                message=f"Staff meeting ({len(outcome.meeting)} attended). {gist}"[:900],
+                task_id=task.id,
+                callback=callback,
+            )
+        if outcome.gave_up:
+            task.error = f"Stalled: {outcome.reason} Fix the cause, then click Retry Failed Tasks."
+            self._emit(
+                run,
+                actor=self.team.leader.id,
+                event_type="recovery_gave_up",
+                message=f"Leader could not recover '{task.title}': {outcome.reason}",
+                level="error",
+                task_id=task.id,
+                callback=callback,
+            )
+            return False
+
+        with self._state_lock:
+            if outcome.new_roles:
+                self.team.staff.extend(outcome.new_roles)
+                self.store.save_team_config(self.team)  # kept for later runs: never auto-deleted
+            existing_ids = {t.id for t in run.tasks}
+            fresh = [cp for cp in outcome.checkpoints if cp.id not in existing_ids]
+            if not fresh:
+                task.error = "Recovery produced no new checkpoints."
+                return False
+            leaf_ids = [cp.id for cp in fresh]
+            for other in run.tasks:
+                if task.id in other.depends_on:
+                    other.depends_on = [d for d in other.depends_on if d != task.id] + leaf_ids
+            run.tasks.extend(fresh)
+            task.status = TaskStatus.REPLACED
+            task.error = ""
+            self.store.save_run(run)
+
+        for role in outcome.new_roles:
+            self._emit(
+                run,
+                actor=self.team.leader.id,
+                event_type="role_added",
+                message=(
+                    f"Leader created new Staff '{role.name}' ({role.id}) on {role.provider.value}/{role.model}, "
+                    f"owning {role.allowed_paths}. It is saved for future runs."
+                ),
+                level="info",
+                task_id=task.id,
+                callback=callback,
+            )
+        self._emit(
+            run,
+            actor=self.team.leader.id,
+            event_type="recovery_plan",
+            message=(
+                f"{outcome.diagnosis} Split '{task.title}' into {len(fresh)} checkpoint(s): "
+                + "; ".join(f"{cp.title} -> {cp.assigned_role_id}" for cp in fresh)
+            )[:900],
+            level="success",
+            task_id=task.id,
+            callback=callback,
+        )
+        return True
 
     def _run_single_task(
         self,
@@ -332,6 +449,8 @@ class Orchestrator:
         task_ws = workspace
         task_verifier = verifier
 
+        blocked_streak = 0
+        rejections = 0
         try:
             # Acquire exclusive file locks before starting work
             self.guard.acquire_locks(task.id, role, task.owned_paths)
@@ -531,6 +650,35 @@ class Orchestrator:
                         callback=callback,
                     )
                 feedback = _format_decision_feedback(decision)
+                rejections += 1
+                trigger = min(max(1, self.team.recovery_after_failures), max(1, task.max_attempts - 1))
+                if (
+                    self.team.self_recovery
+                    and rejections >= trigger
+                    and task.recovery_depth < self.team.max_recovery_rounds
+                    and self.team.staff
+                ):
+                    if self._recover_task(run, task, leader, callback):
+                        return  # replaced by checkpoints; the scheduler picks them up
+                    break  # recovery gave up: stop here (retrying the same task would only burn tokens)
+                # Staff says it is BLOCKED (e.g. wrong folder, missing file): repeating the same attempt
+                # cannot fix that and only burns tokens, so stop after the second identical block.
+                blocked_streak = blocked_streak + 1 if task.staff_notes.strip().upper().startswith("BLOCKED") else 0
+                if blocked_streak >= 2:
+                    task.error = (
+                        "Stalled: Staff reported BLOCKED twice, so more retries would waste tokens. "
+                        f"Leader's note: {decision.feedback[:300]} Fix the cause, then click Retry Failed Tasks."
+                    )
+                    self._emit(
+                        run,
+                        actor=self.team.leader.id,
+                        event_type="changes_requested",
+                        message=f"Stopped retrying '{task.title}': {task.error}",
+                        level="warn",
+                        task_id=task.id,
+                        callback=callback,
+                    )
+                    break
                 next_hint = f" | Next: {'; '.join(decision.next_steps)}" if decision.next_steps else ""
                 self._emit(
                     run,
@@ -691,6 +839,15 @@ class Orchestrator:
                     clarify_if_unclear=False,
                     callback=callback,
                 )
+                if run.status == GoalStatus.COMPLETED:  # answered directly, nothing to execute
+                    self._emit(
+                        run,
+                        actor="orchestrator",
+                        event_type="usage_summary",
+                        message=self.usage.summary_line(),
+                        callback=callback,
+                    )
+                    return self.store.save_run(run)
             else:
                 resumed = [
                     t
@@ -720,7 +877,7 @@ class Orchestrator:
 
             workspace = WorkspaceManager(run.workspace_dir, self.guard)
             verifier = Verifier(run.workspace_dir)
-            leader = self._new_leader()
+            leader = self._new_leader(run)
 
             final_cmd = verify_command or self.team.default_verify_command
             max_global_rounds = (
@@ -744,7 +901,7 @@ class Orchestrator:
                 if self.cancel_event.is_set():
                     break
 
-                all_approved = all(t.status == TaskStatus.APPROVED for t in run.tasks)
+                all_approved = all(t.status in DONE_TASK_STATUSES for t in run.tasks)
                 if not all_approved:
                     break
 
@@ -775,9 +932,10 @@ class Orchestrator:
                         callback=callback,
                     )
 
+                live_tasks = [t for t in run.tasks if t.status != TaskStatus.REPLACED]
                 audit = leader.audit_goal(
                     run.goal,
-                    run.tasks,
+                    live_tasks,
                     final_check_error=final_check_error,
                     target_alignment=target_alignment,
                 )
@@ -799,11 +957,11 @@ class Orchestrator:
                     break
 
                 # Loop back to Staff to correct whatever is still failing or incomplete
-                if global_round < max_global_rounds and run.tasks:
+                if global_round < max_global_rounds and live_tasks:
                     fix_id = str(audit.get("fix_task_id") or "")
                     target_task = next(
-                        (t for t in run.tasks if t.id == fix_id),
-                        run.tasks[-1],
+                        (t for t in live_tasks if t.id == fix_id),
+                        live_tasks[-1],
                     )
                     fix_msg = (
                         str(audit.get("fix_instructions") or "").strip()
@@ -896,7 +1054,7 @@ class Orchestrator:
                     )
             else:
                 run.status = GoalStatus.FAILED
-                failed_ids = [t.id for t in run.tasks if t.status != TaskStatus.APPROVED]
+                failed_ids = [t.id for t in run.tasks if t.status not in DONE_TASK_STATUSES]
                 if failed_ids:
                     run.final_summary = f"Goal incomplete. Unapproved tasks: {failed_ids}."
                 elif not final_check_ok:

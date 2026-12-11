@@ -90,7 +90,7 @@ def compute_role_performance(team: TeamConfig, runs: list[GoalRun]) -> dict[str,
                 entry["tasks_approved"] += 1
                 if task.attempts == 1:
                     entry["first_pass_approvals"] += 1
-            elif task.status in {TaskStatus.FAILED, TaskStatus.BLOCKED}:
+            elif task.status in {TaskStatus.FAILED, TaskStatus.BLOCKED, TaskStatus.REPLACED}:
                 entry["tasks_failed"] += 1
 
     # Calculate 0-100 performance score for each role

@@ -12,7 +12,7 @@ from backend.api.app import create_app
 from backend.config import settings
 from backend.control.skills import check_run_command
 from backend.control.store import StateStore
-from backend.models import EventLog, GoalRun, GoalStatus, TaskStatus
+from backend.models import AgentTask, EventLog, GoalRun, GoalStatus, TaskStatus
 from backend.providers.base import LLMProvider, ProviderError, ResilientProvider
 
 
@@ -221,3 +221,239 @@ def test_models_catalog_reflects_connections(tmp_path, monkeypatch):
     groups = {g["id"]: g for g in client.get("/api/models", params={"live": "false"}).json()}
     assert groups["gemini_api"]["connected"] is True
     assert any(m["model"] == "gemini-3.5-flash-lite" for m in groups["gemini_api"]["models"])
+
+
+# ---------- CLI runs in the project folder; question goals; blocked stall; batch reads ----------
+
+def test_cli_agent_runs_inside_workspace(tmp_path, monkeypatch):
+    import subprocess
+
+    from backend.providers import cli_provider
+
+    seen = {}
+
+    class _Done:
+        returncode = 0
+        stdout = '{"ok": true}'
+        stderr = ""
+
+    def _fake_run(cmd, **kwargs):
+        seen["cwd"] = kwargs.get("cwd")
+        seen["stdin"] = kwargs.get("input")
+        return _Done()
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(cli_provider, "resolve_cli_executable", lambda name: name)
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    cli_provider.CLIProvider(model="claude", cli_command="claude").complete_json(
+        "sys", "user", context={"workspace_dir": str(ws)}
+    )
+    assert seen["cwd"] == str(ws)
+    assert "WORKING DIRECTORY" in seen["stdin"]
+    cli_provider.CLIProvider(model="claude", cli_command="claude").complete_json("sys", "user")
+    assert seen["cwd"] is None
+
+
+def test_question_goal_is_answered_by_leader_without_staff(tmp_path, monkeypatch):
+    from backend.agents.leader import LeaderAgent
+
+    class _Answerer:
+        def complete_json(self, system_prompt, user_prompt, context=None):
+            if (context or {}).get("phase") == "leader_plan":
+                return {"plan_summary": "state", "tasks": [], "answer": "It is a static HTML demo with 253 files."}
+            return LeaderAgent.__init__.__globals__["create_provider"](default_team_config().leader).complete_json(
+                system_prompt, user_prompt, context
+            )
+
+    def _patched(t):
+        inst = LeaderAgent(t)
+        inst.provider = _Answerer()
+        return inst
+
+    monkeypatch.setattr("backend.agents.orchestrator.LeaderAgent", _patched)
+    store = StateStore(tmp_path / "state")
+    orch = Orchestrator(team=default_team_config(), store=store)
+    run = orch.create_run(goal="tell me the state of my project", workspace_dir=tmp_path / "ws")
+    finished = orch.execute_run(run)
+    assert finished.status == GoalStatus.COMPLETED
+    assert finished.tasks == [] and "253 files" in finished.final_summary
+    assert any(e.event_type == "goal_answered" for e in finished.events)
+    assert not any(e.event_type == "task_started" for e in finished.events)
+
+
+def test_staff_blocked_twice_stops_retrying(tmp_path, monkeypatch):
+    from backend.agents.staff import StaffAgent
+
+    calls = {"n": 0}
+
+    def _blocked(self, **kwargs):
+        calls["n"] += 1
+        return "BLOCKED: wrong folder, file missing", []
+
+    monkeypatch.setattr(StaffAgent, "execute_task", _blocked)
+    store = StateStore(tmp_path / "state")
+    team = default_team_config()
+    team.self_recovery = False  # this test is about the stall guard when recovery is off
+    orch = Orchestrator(team=team, store=store)
+    run = orch.create_run(goal="Build core module and tests", workspace_dir=tmp_path / "ws")
+    orch.plan_only(run)
+    run.tasks = run.tasks[:1]
+    run.tasks[0].max_attempts = 5
+    run.tasks[0].depends_on = []
+    finished = orch.execute_run(run)
+    assert calls["n"] == 2  # stopped after the second BLOCKED, not 5 attempts
+    assert "Stalled" in finished.tasks[0].error
+
+
+def test_read_files_batches_several_reads(tmp_path):
+    from backend.control.conflict_guard import ConflictGuard
+    from backend.control.skills import run_read_skill
+    from backend.control.workspace import WorkspaceManager
+
+    (tmp_path / "a.txt").write_text("AAA", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("BBB", encoding="utf-8")
+    role = default_team_config().staff[0]
+    out = run_read_skill(role, WorkspaceManager(tmp_path, ConflictGuard()), {"action": "read_files", "paths": ["a.txt", "b.txt", "nope.txt"]})
+    assert out["files"]["a.txt"] == "AAA" and out["files"]["b.txt"] == "BBB"
+    assert "error" in out["files"]["nope.txt"]
+
+
+def test_final_audit_sees_full_report_of_read_only_task(tmp_path):
+    from backend.agents.leader import LeaderAgent
+    from backend.models import AgentTask, FileChange
+
+    seen = {}
+
+    class _Spy:
+        def complete_json(self, system_prompt, user_prompt, context=None):
+            seen["rows"] = context["tasks"]
+            return {"approved": True, "alignment_score": 99, "summary": "ok"}
+
+    leader = LeaderAgent(default_team_config())
+    leader.provider = _Spy()
+    report = AgentTask(id="r", goal_id="g", title="report", description="d", assigned_role_id="docs_writer",
+                       staff_notes="R" * 3000)
+    edit = AgentTask(id="e", goal_id="g", title="edit", description="d", assigned_role_id="backend_dev",
+                     staff_notes="E" * 3000, files_changed=[FileChange(path="a.py")])
+    leader.audit_goal("explain the project", [report, edit])
+    by_id = {r["id"]: r for r in seen["rows"]}
+    assert len(by_id["r"]["staff_notes"]) == 3000  # full report visible to the audit
+    assert len(by_id["e"]["staff_notes"]) == 600  # edit tasks stay compact
+
+
+# ---------- self-recovery: staff meeting, checkpoints, new Staff roles ----------
+
+def _recovery_orchestrator(tmp_path, monkeypatch, fail_depth0=True):
+    from backend.agents.staff import StaffAgent
+
+    original = StaffAgent.execute_task
+
+    def _flaky(self, **kwargs):
+        if fail_depth0 and kwargs["task"].recovery_depth == 0:
+            return "I could not finish this big task.", []  # no files -> Leader rejects
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(StaffAgent, "execute_task", _flaky)
+    store = StateStore(tmp_path / "state")
+    orch = Orchestrator(team=default_team_config(), store=store)
+    orch.catalog_fn = lambda: [
+        {"id": "claude_cli", "connected": True, "kind": "cli",
+         "models": [{"label": "Claude Sonnet", "provider": "cli", "cli_command": "claude", "model": "claude-sonnet-5-5"}]},
+    ]
+    return orch, store
+
+
+def _first_plan_task(orch, tmp_path):
+    run = orch.create_run(goal="Build core module and status page", workspace_dir=tmp_path / "ws")
+    orch.plan_only(run)
+    return run
+
+
+def test_repeated_rejections_split_task_and_create_staff(tmp_path, monkeypatch):
+    orch, store = _recovery_orchestrator(tmp_path, monkeypatch)
+    run = _first_plan_task(orch, tmp_path)
+    run.tasks = run.tasks[:1]
+    run.tasks[0].depends_on = []
+    original_id = run.tasks[0].id
+    finished = orch.execute_run(run)
+
+    by_id = {t.id: t for t in finished.tasks}
+    assert by_id[original_id].status == TaskStatus.REPLACED
+    cps = [t for t in finished.tasks if t.parent_task_id == original_id]
+    assert len(cps) == 2 and all(t.status == TaskStatus.APPROVED for t in cps)
+    assert all(t.recovery_depth == 1 for t in cps)
+    assert finished.status == GoalStatus.COMPLETED
+    kinds = [e.event_type for e in finished.events]
+    for needed in ("recovery_started", "staff_meeting", "role_added", "recovery_plan"):
+        assert needed in kinds
+    # only 2 rejected attempts happened before recovery, not 3
+    assert by_id[original_id].attempts == 2
+
+
+def test_new_staff_is_saved_forever_with_chosen_model(tmp_path, monkeypatch):
+    orch, store = _recovery_orchestrator(tmp_path, monkeypatch)
+    run = _first_plan_task(orch, tmp_path)
+    run.tasks = run.tasks[:1]
+    run.tasks[0].depends_on = []
+    orch.execute_run(run)
+
+    saved = store.load_team_config()
+    helper = next(r for r in saved.staff if r.id == "recovery_helper")
+    assert helper.auto_created is True
+    assert (helper.provider.value, helper.cli_command, helper.model) == ("cli", "claude", "claude-sonnet-5-5")
+    # a brand-new orchestrator (a later run) still has the role: nothing was deleted
+    later = Orchestrator(team=store.load_team_config(), store=store)
+    assert later.team.get_role("recovery_helper") is not None
+
+
+def test_unknown_model_choice_falls_back_to_failing_role_model():
+    from backend.agents.recovery import resolve_model
+
+    fallback = default_team_config().staff[0]
+    assert resolve_model("nope:made-up", {}, fallback) == (fallback.provider.value, fallback.cli_command, fallback.model)
+    keys = {"g:m": {"label": "x", "provider": "gemini", "cli_command": "", "model": "m"}}
+    assert resolve_model("g:m", keys, fallback) == ("gemini", "", "m")
+
+
+def test_leader_gives_up_on_environmental_blocker(tmp_path, monkeypatch):
+    orch, store = _recovery_orchestrator(tmp_path, monkeypatch)
+    run = _first_plan_task(orch, tmp_path)
+    run.tasks = run.tasks[:1]
+    run.tasks[0].depends_on = []
+    run.tasks[0].description += " ENVBLOCK"
+    finished = orch.execute_run(run)
+    assert finished.status == GoalStatus.FAILED
+    assert finished.tasks[0].status == TaskStatus.FAILED
+    assert "Stalled" in finished.tasks[0].error
+    assert not any(t.parent_task_id for t in finished.tasks)  # nothing was split
+    assert any(e.event_type == "recovery_gave_up" for e in finished.events)
+
+
+def test_recovery_can_be_turned_off(tmp_path, monkeypatch):
+    orch, store = _recovery_orchestrator(tmp_path, monkeypatch)
+    orch.team.self_recovery = False
+    run = _first_plan_task(orch, tmp_path)
+    run.tasks = run.tasks[:1]
+    run.tasks[0].depends_on = []
+    finished = orch.execute_run(run)
+    assert finished.tasks[0].status == TaskStatus.FAILED
+    assert finished.tasks[0].attempts == finished.tasks[0].max_attempts
+    assert not any(e.event_type == "recovery_started" for e in finished.events)
+
+
+def test_checkpoints_cannot_overlap_or_use_unknown_roles():
+    from backend.agents.recovery import RecoveryCoordinator
+    from backend.agents.leader import LeaderAgent
+
+    team = default_team_config()
+    coord = RecoveryCoordinator(team, LeaderAgent(team))
+    task = AgentTask(id="t", goal_id="g", title="x", description="d", assigned_role_id=team.staff[0].id, owned_paths=["app/**"])
+    raw = [
+        {"id": "a", "assigned_role_id": team.staff[0].id, "owned_paths": ["app/core.py"]},
+        {"id": "b", "assigned_role_id": team.staff[0].id, "owned_paths": ["app/**"]},
+    ]
+    with pytest.raises(Exception):
+        coord._build_checkpoints(raw, task, [], [])
+    with pytest.raises(Exception):
+        coord._build_checkpoints([{"id": "a", "assigned_role_id": "ghost", "owned_paths": ["x.py"]}], task, [], [])

@@ -34,6 +34,7 @@ from backend.control.skills import SKILL_CATALOG
 from backend.control.store import StateStore, atomic_write_text
 from backend.control.workspace import WorkspaceManager
 from backend.models import (
+    DONE_TASK_STATUSES,
     AgentRole,
     AttachmentRef,
     CreateGoalRequest,
@@ -559,7 +560,7 @@ def create_app(
         run = store.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
-        unapproved = [t.id for t in run.tasks if t.status != TaskStatus.APPROVED]
+        unapproved = [t.id for t in run.tasks if t.status not in DONE_TASK_STATUSES]
         if unapproved:
             raise HTTPException(
                 status_code=400,
@@ -607,7 +608,7 @@ def create_app(
                 message=f"Boss {'APPROVED' if req.approved else 'REJECTED'} '{task.title}': {task.review.feedback}",
             )
         )
-        if all(t.status == TaskStatus.APPROVED for t in run.tasks):
+        if all(t.status in DONE_TASK_STATUSES for t in run.tasks):
             run.status = GoalStatus.COMPLETED
             run.final_summary = f"Goal completed: {len(run.tasks)}/{len(run.tasks)} tasks approved."
         return store.save_run(run)

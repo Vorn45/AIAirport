@@ -34,6 +34,12 @@ class TaskStatus(str, Enum):
     APPROVED = "approved"
     BLOCKED = "blocked"
     FAILED = "failed"
+    # Split by the Leader into smaller checkpoint tasks after repeated failed reports (kept for history).
+    REPLACED = "replaced"
+
+
+# A task in one of these states needs no more work.
+DONE_TASK_STATUSES = {TaskStatus.APPROVED, TaskStatus.REPLACED}
 
 
 class GoalStatus(str, Enum):
@@ -70,6 +76,9 @@ class AgentRole(BaseModel):
         ]
     )
     can_write_files: bool = True
+    # Roles the Leader created itself during recovery. They are saved and never auto-deleted.
+    auto_created: bool = False
+    created_reason: str = ""
 
 
 class TeamConfig(BaseModel):
@@ -88,6 +97,12 @@ class TeamConfig(BaseModel):
     # Don't re-review output that is byte-identical to something already approved for the same goal
     # (recorded in <workspace>/.agentctl/MEMORY.md).
     reuse_reviewed_work: bool = True
+    # --- self-recovery: when a Staff report is rejected repeatedly ---
+    self_recovery: bool = True
+    recovery_after_failures: int = 2  # rejected reports before the Leader steps in
+    max_recovery_rounds: int = 1  # how many times one task may be split (stops endless loops)
+    recovery_meeting: bool = True  # ask every Staff role for input first (one short call each)
+    max_auto_staff: int = 3  # new Staff roles the Leader may create per recovery
     leader: AgentRole
     # Optional cheaper model that does the per-task review/check instead of the Leader.
     reviewer: AgentRole | None = None
@@ -166,6 +181,8 @@ class AgentTask(BaseModel):
     review: ReviewDecision | None = None
     review_history: list[ReviewDecision] = Field(default_factory=list)
     error: str = ""
+    recovery_depth: int = 0  # 0 = original plan task, 1 = checkpoint created by a recovery
+    parent_task_id: str = ""  # the task this checkpoint was split from
 
 
 class EventLog(BaseModel):

@@ -369,7 +369,7 @@ export default function CartoonWorkflow({
       key: "work",
       label: "3. Staff Work",
       active: run?.status === "executing",
-      done: Boolean(run && run.tasks.length > 0 && run.tasks.every((t) => t.status === "approved")),
+      done: Boolean(run && run.tasks.length > 0 && run.tasks.every((t) => t.status === "approved" || t.status === "replaced")),
     },
     {
       key: "check",

@@ -182,6 +182,21 @@ def run_read_skill(
         files = workspace.list_files(limit=200, prefix=prefix)
         return {"skill": "list_files", "files": files}
 
+    if action == "read_files":
+        # One model turn can read several files (much faster than one turn per file).
+        if "read_file" not in role.skills:
+            return {"error": f"Role '{role.id}' does not have the 'read_file' skill enabled."}
+        paths = payload.get("paths") or []
+        if not isinstance(paths, list):
+            return {"skill": "read_files", "error": "'paths' must be a list of relative file paths."}
+        files: dict[str, str] = {}
+        for raw_path in [str(p).strip() for p in paths[:5] if str(p).strip()]:
+            try:
+                files[raw_path] = workspace.read_file(raw_path, max_chars=6000)
+            except Exception as exc:
+                files[raw_path] = f"<error: {exc}>"
+        return {"skill": "read_files", "files": files}
+
     if action == "read_file":
         if "read_file" not in role.skills:
             return {"error": f"Role '{role.id}' does not have the 'read_file' skill enabled."}

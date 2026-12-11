@@ -59,15 +59,18 @@ STRICT RULES TO PREVENT WORK CONFLICTS:
 6. For `verify_command`, scope implementation tasks to checking ONLY their own files (e.g., `python -m py_compile app/core.py` or `npx tsc --noEmit`) — NEVER run the full `pytest` / test suite on an implementation task if `qa_engineer` still needs to update/fix tests downstream! Put full test runs on the QA/test task.
 7. Respect `HOST_OS`: on Windows (`cmd.exe`), NEVER use POSIX/bash commands like `test -f`, `test ! -f`, `rm -rf`, `grep`, or `cat` in `verify_command` (use `python -c ...`, `node -e ...`, `pytest`, `npm test`, etc., or `""`).
 8. If `ATTACHED USER FILES` contains screenshots/images (`image/*`), inspect what UI component, text, or error is SHOWN inside the screenshot, use `search_code` / `read_file` to locate the real workspace source file(s), and assign tasks on those workspace files — NEVER plan a task to delete an uploaded screenshot attachment!
+9. If the goal is ONLY a question or a read-only report (nothing must be created, edited or deleted — e.g. "what is the state of my project?"), do NOT create Staff tasks. Answer it yourself from what you inspected: return `"tasks": []` and put the complete answer in `"answer"`.
 
 If you need to inspect existing files or trace errors first, call a read skill before finalizing your plan:
   {"action": "analyze_project"}
   {"action": "read_file", "path": "relative/path", "start_line": 1, "end_line": 150}
+  {"action": "read_files", "paths": ["a/one", "b/two"]}   (up to 5 files in ONE turn: preferred, much faster)
   {"action": "search_code", "query": "text"}
 
 Otherwise return the task plan JSON matching this exact schema:
 {
   "plan_summary": "root-cause analysis + high-accuracy plan summary",
+  "answer": "ONLY for question/report goals with no file changes: the full answer (otherwise omit)",
   "new_roles": [
     {
       "id": "optional_new_role_id",
@@ -274,6 +277,8 @@ class LeaderAgent:
         )
         self.last_added_roles: list[AgentRole] = []
         self._digest_cache: dict[str, str] = {}
+        self.workspace_dir = ""  # set by the orchestrator so CLI agents run inside the project folder
+        self.last_answer = ""  # direct answer when the goal is a question (no Staff tasks needed)
         self.memory_was_fresh = False  # True if MEMORY.md already matched the project's structure
 
     def bind(self, usage: Any, memory: ProjectMemory | None) -> None:
@@ -331,6 +336,7 @@ class LeaderAgent:
         prompt = f"HUMAN GOAL:\n{goal}\n\n{project_block}{attached_block}"
         ctx: dict[str, Any] = {
             "phase": "leader_understand",
+            "workspace_dir": self.workspace_dir or str(workspace.root),
             "goal": goal,
             "project_object": project_obj,
             "attachments": [a.model_dump(mode="json") for a in (attachments or [])],
@@ -358,6 +364,7 @@ class LeaderAgent:
     ) -> tuple[str, list[AgentTask]]:
         """Ask the Leader model to analyze files, expand roles if needed, and build a conflict-free plan."""
         self.last_added_roles = []
+        self.last_answer = ""
         staff_summary = [
             {
                 "id": s.id,
@@ -416,6 +423,7 @@ class LeaderAgent:
         )
         ctx: dict[str, Any] = {
             "phase": "leader_plan",
+            "workspace_dir": self.workspace_dir or (str(workspace.root) if workspace is not None else ""),
             "goal": goal,
             "staff": staff_summary,
             "workspace_files": workspace_files,
@@ -434,7 +442,7 @@ class LeaderAgent:
                     plan_prompt += f"\nFILES INSPECTED:\n{json.dumps(skill_history, indent=2)}\n"
                 probe = self.provider.complete_json(LEADER_PLAN_SYSTEM, plan_prompt, context=ctx)
                 action = str(probe.get("action", "")).lower()
-                if action in {"analyze_project", "read_file", "search_code", "list_files"} and "tasks" not in probe:
+                if action in {"analyze_project", "read_file", "read_files", "search_code", "list_files"} and "tasks" not in probe:
                     obs = run_read_skill(self.team.leader, workspace, probe)
                     skill_history.append({"call": probe, "result": obs})
                     continue
@@ -476,6 +484,10 @@ class LeaderAgent:
 
             plan_summary = str(raw.get("plan_summary", "Leader plan created."))
             raw_tasks = raw.get("tasks", [])
+            answer = str(raw.get("answer") or "").strip()
+            if isinstance(raw_tasks, list) and not raw_tasks and answer:
+                self.last_answer = answer  # question/report goal: no Staff work needed
+                return plan_summary, []
             if not isinstance(raw_tasks, list) or not raw_tasks:
                 last_error = "Plan must include a non-empty 'tasks' list."
                 continue
@@ -572,6 +584,7 @@ class LeaderAgent:
         )
         ctx: dict[str, Any] = {
             "phase": "leader_review",
+            "workspace_dir": self.workspace_dir or str(workspace.root),
             "task": task.model_dump(mode="json"),
             "verification": task.verification.model_dump(mode="json") if task.verification else None,
             "files_changed": [c.model_dump(mode="json") for c in task.files_changed],
@@ -631,7 +644,8 @@ class LeaderAgent:
                 "status": t.status.value,
                 "files_changed": [c.path for c in t.files_changed],
                 "verification_passed": t.verification.passed if t.verification else None,
-                "staff_notes": t.staff_notes[:500],
+                # Read-only tasks (no files changed) deliver their result in the notes: show all of it.
+                "staff_notes": t.staff_notes[: (600 if t.files_changed else 4000)],
             }
             for t in tasks
         ]
@@ -644,6 +658,7 @@ class LeaderAgent:
         )
         ctx: dict[str, Any] = {
             "phase": "leader_final_audit",
+            "workspace_dir": self.workspace_dir,
             "goal": goal,
             "tasks": summary_rows,
             "final_check_error": final_check_error,
@@ -697,6 +712,7 @@ class LeaderAgent:
         )
         ctx: dict[str, Any] = {
             "phase": "leader_learn_roles",
+            "workspace_dir": str(workspace.root),
             "project_object": project_obj,
             "current_staff": [s.model_dump(mode="json") for s in self.team.staff],
         }

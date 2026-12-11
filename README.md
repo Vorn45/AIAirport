@@ -74,3 +74,14 @@ Each project folder gets `.agentctl/MEMORY.md` the first time you run a goal on 
 - **Reviewed & approved files**: a table of files already approved, with a content hash and the goal.
 
 Effects: the Leader inspects far less when the memory is fresh, Staff are told which files were already approved and unchanged, and re-running the same goal does not pay for a review when the output is byte-identical to what was approved. Delete a table row, or the whole file, to force a fresh look. Turn the review reuse off with `reuse_reviewed_work: false` in the team config. Consider adding `.agentctl/` to the project's `.gitignore`.
+
+## Self-recovery (when a Staff keeps failing)
+
+If a Staff report is rejected twice, the Leader does not just retry the same thing:
+
+1. **Staff meeting**: every Staff role gives a short opinion (one small call each, in parallel).
+2. **Checkpoints**: the Leader splits the task into small, verifiable steps and assigns each to the best-fitting role.
+3. **New Staff**: if no role fits a step, the Leader creates one and picks a model from the AIs you have connected (strong for risky logic, cheap for docs). New roles are saved with an `AUTO` badge and are never deleted automatically.
+4. **Give up early** when the blocker is environmental (wrong folder, missing files), instead of burning tokens.
+
+Settings (team config): `self_recovery`, `recovery_after_failures`, `recovery_meeting`, `max_recovery_rounds`, `max_auto_staff`. A task can be split once, so this cannot loop forever.

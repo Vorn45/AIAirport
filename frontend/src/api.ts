@@ -12,6 +12,8 @@ export interface AgentRole {
   denied_paths: string[];
   skills: string[];
   can_write_files: boolean;
+  auto_created?: boolean;
+  created_reason?: string;
 }
 
 export interface TeamConfig {
@@ -22,6 +24,11 @@ export interface TeamConfig {
   max_skill_steps: number;
   max_run_tokens?: number;
   skip_leader_review_on_failed_check?: boolean;
+  self_recovery?: boolean;
+  recovery_after_failures?: number;
+  max_recovery_rounds?: number;
+  recovery_meeting?: boolean;
+  max_auto_staff?: number;
   leader: AgentRole;
   reviewer?: AgentRole | null;
   memory?: AgentRole | null;

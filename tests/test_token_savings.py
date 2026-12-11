@@ -152,6 +152,7 @@ def test_failed_check_skips_review_model_call(tmp_path, monkeypatch):
     monkeypatch.setattr(LeaderAgent, "review_task", _counting)
     store = StateStore(tmp_path / "state")
     team = default_team_config()
+    team.self_recovery = False  # this test is about the review skip, not about recovery
     orch = Orchestrator(team=team, store=store)
     run = orch.create_run(goal="Build core module and tests", workspace_dir=tmp_path / "ws")
     orch.plan_only(run)

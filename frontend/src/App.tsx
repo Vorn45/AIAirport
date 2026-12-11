@@ -616,6 +616,13 @@ export default function App() {
     await persistTeam(team, "Team configuration saved.");
   }
 
+  async function saveTeamPatch(patch: Partial<TeamConfig>) {
+    if (!team) return;
+    const next = { ...team, ...patch };
+    setTeam(next);
+    await persistTeam(next, "Team configuration saved.");
+  }
+
   async function refreshConnections() {
     try {
       const [ps, mg] = await Promise.all([api.providersStatus(), api.listModels(true)]);
@@ -1822,6 +1829,47 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="card" style={{ marginBottom: 14 }}>
+                <div className="section-label" style={{ margin: 0 }}>Self-recovery when a Staff keeps failing</div>
+                <div style={{ fontSize: "0.8rem", color: "var(--muted)", margin: "2px 0 10px" }}>
+                  After repeated rejected reports the Leader calls a Staff meeting, splits the work into small checkpoints,
+                  and creates a new Staff (with a suitable model) if nobody fits. Created Staff are kept for later.
+                </div>
+                <div style={{ display: "flex", gap: 16, alignItems: "center", flexWrap: "wrap" }}>
+                  <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: "0.85rem" }}>
+                    <input
+                      type="checkbox"
+                      checked={team.self_recovery ?? true}
+                      onChange={(e) => void saveTeamPatch({ self_recovery: e.target.checked })}
+                    />
+                    Leader recovers failed tasks
+                  </label>
+                  <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: "0.85rem" }}>
+                    <input
+                      type="checkbox"
+                      checked={team.recovery_meeting ?? true}
+                      disabled={!(team.self_recovery ?? true)}
+                      onChange={(e) => void saveTeamPatch({ recovery_meeting: e.target.checked })}
+                    />
+                    Hold a Staff meeting first
+                  </label>
+                  <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: "0.85rem" }}>
+                    After
+                    <input
+                      type="number"
+                      min={1}
+                      max={5}
+                      style={{ width: 56 }}
+                      disabled={!(team.self_recovery ?? true)}
+                      value={team.recovery_after_failures ?? 2}
+                      onChange={(e) => setTeam({ ...team, recovery_after_failures: Math.max(1, Number(e.target.value) || 2) })}
+                      onBlur={() => void handleSaveTeam()}
+                    />
+                    rejected reports
+                  </label>
+                </div>
+              </div>
+
               <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
                 <div className="section-label" style={{ margin: 0 }}>Set every Staff to</div>
                 <div style={{ minWidth: 280 }}>
@@ -1840,6 +1888,11 @@ export default function App() {
                   <div key={staff.id} className="card">
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                       <span className="badge completed">STAFF</span>
+                      {staff.auto_created && (
+                        <span className="badge planning" title={staff.created_reason || "Created by the Leader"}>
+                          AUTO
+                        </span>
+                      )}
                       <div style={{ display: "flex", gap: 6 }}>
                         <button
                           className="secondary"

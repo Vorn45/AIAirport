@@ -120,8 +120,17 @@ class CLIProvider(LLMProvider):
                 "(read/view these files directly if needed to see what the human is pointing at):\n"
                 f"{paths_txt}\n"
             )
+        workspace = str((context or {}).get("workspace_dir") or "")
+        cwd = workspace if workspace and Path(workspace).is_dir() else None
+        cwd_note = (
+            "\n\nWORKING DIRECTORY: your current directory IS the project workspace. You may READ files here "
+            "to understand the project, but do NOT modify files or run commands yourself; the harness "
+            "applies every change from your JSON reply.\n"
+            if cwd
+            else ""
+        )
         combined_prompt = (
-            f"{system_prompt}\n\n"
+            f"{system_prompt}{cwd_note}\n\n"
             "IMPORTANT: Return ONLY a valid JSON object matching the schema.\n\n"
             f"{user_prompt}{image_note}"
         )
@@ -144,6 +153,7 @@ class CLIProvider(LLMProvider):
                 input=combined_prompt if send_stdin else None,
                 env=env,
                 shell=use_shell,
+                cwd=cwd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
