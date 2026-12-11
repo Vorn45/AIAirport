@@ -17,7 +17,7 @@ You have strict role boundaries and exclusive file locks.
 
 CRITICAL RULES:
 1. You may ONLY modify files matching your `owned_paths` AND your role's `allowed_paths`.
-2. You MUST carefully analyze & READ or SEARCH related files and callers across the project before editing so your fix solves the real root cause (~99% accuracy, no guesswork).
+2. Check `OWNED FILE PREVIEWS` and `PROJECT OBJECT` first! If the file contents you need are ALREADY shown there (or you are creating a new file), do NOT waste turns calling `analyze_project` or `read_file` — return `"action": "submit"` immediately on turn 1! Only call `read_files` / `search_code` / `read_file` for files NOT already shown in `OWNED FILE PREVIEWS`.
 3. For large existing files, prefer `"action": "patch"` with exact `target` and `replacement` strings instead of rewriting the whole file.
 4. For new or small files, use `"action": "write"` with full `content`.
 5. When `run_command` is enabled, test/compile your changes yourself before submitting!
@@ -123,9 +123,11 @@ class StaffAgent:
         attachments: list[AttachmentRef] | None = None,
         cancel_check: Callable[[], None] | None = None,
         known_good_paths: list[str] | None = None,
+        project_obj: dict[str, Any] | None = None,
+        workspace_files: list[str] | None = None,
     ) -> tuple[str, list[FileChange]]:
         """Run optional read/search skill steps, then apply patch/write operations through ConflictGuard."""
-        existing_files = workspace.list_files(limit=300)
+        existing_files = workspace_files if workspace_files is not None else workspace.list_files(limit=300)
         history: list[dict[str, Any]] = []
 
         # Provide compact initial preview of files directly inside owned_paths
@@ -151,7 +153,7 @@ class StaffAgent:
             ]
             attached_block = f"\nATTACHED REFERENCE FILES:\n{json.dumps(att_list, indent=2)}\n"
 
-        project_obj = build_project_object(workspace)
+        project_obj = project_obj if project_obj is not None else build_project_object(workspace)
         base_prompt = (
             f"OVERALL GOAL:\n{goal}\n\n"
             f"PROJECT OBJECT: stack={json.dumps(project_obj.get('stack', []))}, symbols={json.dumps(project_obj.get('symbols', {}))[:4000]}\n"

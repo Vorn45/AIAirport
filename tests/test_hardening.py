@@ -346,6 +346,8 @@ def test_final_audit_sees_full_report_of_read_only_task(tmp_path):
 
 def _recovery_orchestrator(tmp_path, monkeypatch, fail_depth0=True):
     from backend.agents.staff import StaffAgent
+    from backend.providers.cli_provider import CLIProvider
+    from backend.providers.mock_provider import MockProvider
 
     original = StaffAgent.execute_task
 
@@ -355,6 +357,14 @@ def _recovery_orchestrator(tmp_path, monkeypatch, fail_depth0=True):
         return original(self, **kwargs)
 
     monkeypatch.setattr(StaffAgent, "execute_task", _flaky)
+    # recovery_helper picks the catalog's claude CLI model; stub CLI execution offline
+    monkeypatch.setattr(
+        CLIProvider,
+        "complete_json",
+        lambda self, system_prompt, user_prompt, context=None: MockProvider(model=self.model).complete_json(
+            system_prompt, user_prompt, context
+        ),
+    )
     store = StateStore(tmp_path / "state")
     orch = Orchestrator(team=default_team_config(), store=store)
     orch.catalog_fn = lambda: [
@@ -457,3 +467,165 @@ def test_checkpoints_cannot_overlap_or_use_unknown_roles():
         coord._build_checkpoints(raw, task, [], [])
     with pytest.raises(Exception):
         coord._build_checkpoints([{"id": "a", "assigned_role_id": "ghost", "owned_paths": ["x.py"]}], task, [], [])
+
+
+def test_workspace_breadth_first_skips_postgres_data_volume_and_sees_manifests(tmp_path):
+    from backend.control.conflict_guard import ConflictGuard
+    from backend.control.skills import build_project_object
+    from backend.control.workspace import WorkspaceManager
+
+    (tmp_path / "db" / "base" / "1").mkdir(parents=True)
+    (tmp_path / "db" / "PG_VERSION").write_text("16\n", encoding="utf-8")
+    for idx in range(350):
+        (tmp_path / "db" / "base" / "1" / f"{1000 + idx}").write_text("bin", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text("version: '3.8'\n", encoding="utf-8")
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "package.json").write_text('{"name": "camcyber-api"}', encoding="utf-8")
+    (tmp_path / "api" / "index.ts").write_text("export const ok = true;\n", encoding="utf-8")
+
+    ws = WorkspaceManager(tmp_path, ConflictGuard())
+    obj = build_project_object(ws)
+    assert "docker-compose.yml" in obj["files_sample"]
+    assert "api/package.json" in obj["manifests"]
+    assert "docker-compose.yml" in obj["manifests"]
+    assert not any(f.startswith("db/base/") for f in obj["files_sample"])
+
+
+def test_leader_empty_plan_prompts_clarification_instead_of_crashing(tmp_path, monkeypatch):
+    from backend.agents.leader import LeaderAgent
+
+    class _UnclearLeader:
+        def complete_json(self, system_prompt, user_prompt, context=None):
+            phase = (context or {}).get("phase", "")
+            if phase == "leader_understand":
+                return {
+                    "project_purpose": "Compose stack.",
+                    "goal_understanding": "Goal 'change language in project' is ambiguous.",
+                    "is_clear": False,
+                    "questions": ["Do you want Khmer UI copy or converting code to another language?"],
+                }
+            if phase == "leader_plan":
+                return {
+                    "plan_summary": "Goal is unclear and this workspace has no app source code yet.",
+                    "questions": ["Which target language and which app folder should be updated?"],
+                    "tasks": [],
+                }
+            return {"digest": "Compose workspace."}
+
+    monkeypatch.setattr(LeaderAgent, "__init__", _patch_leader_init(_UnclearLeader()))
+    store = StateStore(tmp_path / "state")
+    orch = Orchestrator(team=default_team_config(), store=store)
+    run = orch.create_run(goal="i mean change language in project", workspace_dir=tmp_path)
+    finished = orch.execute_run(run, clarify_if_unclear=False)
+    assert finished.status == GoalStatus.NEEDS_CLARIFICATION
+    assert len(finished.clarification_questions) >= 1
+
+
+def _patch_leader_init(fake_provider):
+    orig_init = None
+    from backend.agents.leader import LeaderAgent
+
+    orig_init = LeaderAgent.__init__
+
+    def _init(self, team, usage=None, memory=None):
+        orig_init(self, team, usage=usage, memory=memory)
+        self.provider = fake_provider
+        self.review_provider = fake_provider
+
+    return _init
+
+
+def test_orchestrator_passes_recent_workspace_goals_for_followup_context(tmp_path, monkeypatch):
+    from backend.agents.leader import LeaderAgent
+
+    seen_prompts = []
+
+    class _SpyLeader:
+        def complete_json(self, system_prompt, user_prompt, context=None):
+            phase = (context or {}).get("phase", "")
+            if phase in {"leader_understand", "leader_plan"}:
+                seen_prompts.append(user_prompt)
+            if phase == "leader_understand":
+                return {"project_purpose": "Web app.", "goal_understanding": "Use Khmer.", "is_clear": True, "questions": []}
+            if phase == "leader_plan":
+                return {
+                    "plan_summary": "Update copy.",
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "title": "Update README",
+                            "description": "Write Khmer note",
+                            "assigned_role_id": "docs_writer",
+                            "owned_paths": ["README.md"],
+                            "acceptance_criteria": ["Updated"],
+                        }
+                    ],
+                }
+            if phase == "leader_review":
+                return {"approved": True, "feedback": "ok", "next_steps": []}
+            if phase == "leader_final_audit":
+                return {"approved": True, "alignment_score": 99, "summary": "ok"}
+            return {"digest": "Web app."}
+
+    monkeypatch.setattr(LeaderAgent, "__init__", _patch_leader_init(_SpyLeader()))
+    store = StateStore(tmp_path / "state")
+    orch = Orchestrator(team=default_team_config(), store=store)
+    r1 = orch.create_run(goal="just use only khmer language", workspace_dir=tmp_path)
+    r1.status = GoalStatus.COMPLETED
+    r1.final_summary = "Switched chat to Khmer."
+    store.save_run(r1)
+
+    r2 = orch.create_run(goal="i mean change language in project", workspace_dir=tmp_path)
+    orch.plan_only(r2)
+    assert any("RECENT GOALS ON THIS WORKSPACE" in p and "just use only khmer language" in p for p in seen_prompts)
+
+
+def test_proceed_anyway_after_clarification_never_loops_back_to_questions(tmp_path, monkeypatch):
+    from backend.agents.leader import LeaderAgent
+    from backend.models import EventLog
+
+    calls = {"plan": 0}
+
+    class _LoopingLeader:
+        def complete_json(self, system_prompt, user_prompt, context=None):
+            phase = (context or {}).get("phase", "")
+            if phase == "leader_plan":
+                calls["plan"] += 1
+                if "Proceed Anyway" not in user_prompt and calls["plan"] <= 2:
+                    return {
+                        "plan_summary": "Need details on UI change.",
+                        "questions": ["What UI style do you want?"],
+                        "tasks": [],
+                    }
+                return {
+                    "plan_summary": "Update UI styling autonomously.",
+                    "tasks": [
+                        {
+                            "id": "t-ui",
+                            "title": "Modernize UI",
+                            "description": "Update stylesheet and docs",
+                            "assigned_role_id": "docs_writer",
+                            "owned_paths": ["README.md"],
+                            "acceptance_criteria": ["Updated"],
+                        }
+                    ],
+                }
+            if phase == "leader_review":
+                return {"approved": True, "feedback": "ok", "next_steps": []}
+            return {"digest": "App."}
+
+    monkeypatch.setattr(LeaderAgent, "__init__", _patch_leader_init(_LoopingLeader()))
+    store = StateStore(tmp_path / "state")
+    orch = Orchestrator(team=default_team_config(), store=store)
+    run = orch.create_run(goal="change ui", workspace_dir=tmp_path)
+    paused = orch.execute_run(run, clarify_if_unclear=False)
+    assert paused.status == GoalStatus.NEEDS_CLARIFICATION
+
+    # Simulate clicking "Proceed Anyway" with no answer text
+    paused.events.append(EventLog(actor="human", event_type="human_clarified", message="Proceed Anyway"))
+    paused.clarification_questions = []
+    store.save_run(paused)
+
+    resumed = orch.execute_run(paused, clarify_if_unclear=False)
+    assert resumed.status == GoalStatus.COMPLETED
+    assert len(resumed.tasks) == 1 and resumed.tasks[0].status == TaskStatus.APPROVED

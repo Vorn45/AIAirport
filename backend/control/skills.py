@@ -108,6 +108,11 @@ KEY_PROJECT_FILES = (
     "Cargo.toml",
     "composer.json",
     "index.html",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "Dockerfile",
+    "Makefile",
 )
 
 SYMBOL_RE = re.compile(
@@ -125,13 +130,16 @@ def build_project_object(workspace: WorkspaceManager) -> dict[str, Any]:
     stack = detect_project_stack(workspace.root, files)
 
     manifests: dict[str, str] = {}
-    file_set = set(files)
-    for name in KEY_PROJECT_FILES:
-        if name in file_set:
-            try:
-                manifests[name] = workspace.read_file(name, max_chars=2500)
-            except OSError:
-                continue
+    key_order = {name: idx for idx, name in enumerate(KEY_PROJECT_FILES)}
+    manifest_candidates = sorted(
+        (rel for rel in files if PurePath(rel).name in key_order and rel.count("/") <= 2),
+        key=lambda rel: (rel.count("/"), key_order[PurePath(rel).name], rel),
+    )
+    for rel in manifest_candidates[:10]:
+        try:
+            manifests[rel] = workspace.read_file(rel, max_chars=2500)
+        except OSError:
+            continue
 
     symbols: dict[str, list[str]] = {}
     code_exts = (".py", ".ts", ".tsx", ".js", ".jsx", ".vue", ".java", ".kt", ".go", ".cs", ".php", ".rs")

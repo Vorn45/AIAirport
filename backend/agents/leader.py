@@ -30,13 +30,13 @@ from backend.providers import create_provider
 from backend.providers.base import ResilientProvider
 
 
-LEADER_UNDERSTAND_SYSTEM = """You are the Leader (Tech Lead) analyzing a Project Object, any attached files/screenshots, and a human's goal BEFORE planning tasks.
-Examine the project's manifests, README, code symbols, and attached files (and visually inspect any attached screenshots/images to see what element, UI, or error the human is pointing at).
+LEADER_UNDERSTAND_SYSTEM = """You are the Leader (Tech Lead) analyzing a Project Object, any attached files/screenshots, recent goals on this workspace, and a human's goal BEFORE planning tasks.
+Examine the project's manifests, README, code symbols, recent workspace goals, and attached files (and visually inspect any attached screenshots/images to see what element, UI, or error the human is pointing at).
 IMPORTANT: Attached image/screenshot files are VISUAL REFERENCES explaining what the human sees or wants changed inside the project — do NOT interpret deleting/editing the uploaded screenshot itself as the goal unless the human explicitly names that file path inside the workspace.
 
 Decide whether the human's goal is clear enough to execute accurately:
-- If the goal is clear and actionable (or the human already answered questions), set `is_clear: true` and `questions: []`.
-- If the goal is very vague or ambiguous (e.g. "add more", "fix it", "update code" without saying what to change), set `is_clear: false` and ask 1 to 3 concise, concrete questions so you understand the human's exact intent.
+- If the goal is clear and actionable (or clarified by recent workspace goals / human answers), set `is_clear: true` and `questions: []`.
+- If the goal is very vague or ambiguous (e.g. "add more", "fix it", "change language in project" without specifying which language or whether spoken UI text vs programming language), set `is_clear: false` and ask 1 to 3 concise, concrete questions so you understand the human's exact intent.
 
 Return JSON matching this exact schema:
 {
@@ -48,7 +48,7 @@ Return JSON matching this exact schema:
 
 
 LEADER_PLAN_SYSTEM = """You are the Leader (Tech Lead) of a structured software engineering team handling potentially large codebases and complex bugs or features.
-First thoroughly scan/read the relevant files (`read_file`, `search_code`, `analyze_project`) to find the exact root cause and all impacted modules, then decompose the goal into conflict-free Staff tasks.
+Inspect `PROJECT OBJECT SUMMARY`, `PROJECT MEMORY`, `RECENT GOALS ON THIS WORKSPACE`, and `EXISTING WORKSPACE FILES` first. If they already identify the relevant files or question answer clearly, return your JSON plan directly on turn 1 (do NOT waste turns calling `analyze_project` or `list_files`). Only call `read_files` / `search_code` / `read_file` when you genuinely need exact lines or code you haven't seen yet.
 
 STRICT RULES TO PREVENT WORK CONFLICTS:
 1. Assign tasks to existing `STAFF ROLES`, OR if existing roles do not cover part of this big project / error or need extra specialist help, define new non-overlapping roles in `"new_roles"` and assign tasks to them!
@@ -59,7 +59,7 @@ STRICT RULES TO PREVENT WORK CONFLICTS:
 6. For `verify_command`, scope implementation tasks to checking ONLY their own files (e.g., `python -m py_compile app/core.py` or `npx tsc --noEmit`) — NEVER run the full `pytest` / test suite on an implementation task if `qa_engineer` still needs to update/fix tests downstream! Put full test runs on the QA/test task.
 7. Respect `HOST_OS`: on Windows (`cmd.exe`), NEVER use POSIX/bash commands like `test -f`, `test ! -f`, `rm -rf`, `grep`, or `cat` in `verify_command` (use `python -c ...`, `node -e ...`, `pytest`, `npm test`, etc., or `""`).
 8. If `ATTACHED USER FILES` contains screenshots/images (`image/*`), inspect what UI component, text, or error is SHOWN inside the screenshot, use `search_code` / `read_file` to locate the real workspace source file(s), and assign tasks on those workspace files — NEVER plan a task to delete an uploaded screenshot attachment!
-9. If the goal is ONLY a question or a read-only report (nothing must be created, edited or deleted — e.g. "what is the state of my project?"), do NOT create Staff tasks. Answer it yourself from what you inspected: return `"tasks": []` and put the complete answer in `"answer"`.
+9. If the goal is ONLY a question or a read-only report (nothing must be created, edited or deleted — e.g. "what is the state of my project?"), do NOT create Staff tasks: return `"tasks": []` and put the complete answer in `"answer"`. However, do NOT mistake a project-modification request (e.g. "use Khmer language", "change language in project") for a chat-language preference unless the workspace has no editable source code. If the goal is too ambiguous or the workspace lacks editable files for what the human asked, return `"tasks": []`, explain clearly in `"plan_summary"`, and put 1-2 short clarifying questions in `"questions": [...]`.
 
 If you need to inspect existing files or trace errors first, call a read skill before finalizing your plan:
   {"action": "analyze_project"}
@@ -69,8 +69,11 @@ If you need to inspect existing files or trace errors first, call a read skill b
 
 Otherwise return the task plan JSON matching this exact schema:
 {
+  "project_purpose": "1 short sentence describing what this project builds",
+  "goal_understanding": "1 clear sentence stating what the human wants done",
   "plan_summary": "root-cause analysis + high-accuracy plan summary",
   "answer": "ONLY for question/report goals with no file changes: the full answer (otherwise omit)",
+  "questions": [],
   "new_roles": [
     {
       "id": "optional_new_role_id",
@@ -277,9 +280,20 @@ class LeaderAgent:
         )
         self.last_added_roles: list[AgentRole] = []
         self._digest_cache: dict[str, str] = {}
+        self._project_obj_cache: dict[str, dict[str, Any]] = {}
         self.workspace_dir = ""  # set by the orchestrator so CLI agents run inside the project folder
         self.last_answer = ""  # direct answer when the goal is a question (no Staff tasks needed)
+        self.last_questions: list[str] = []  # clarifying questions if plan_goal cannot safely act yet
+        self.last_project_purpose = ""
+        self.last_goal_understanding = ""
         self.memory_was_fresh = False  # True if MEMORY.md already matched the project's structure
+
+    def _get_project_object(self, workspace: WorkspaceManager) -> dict[str, Any]:
+        """Cache build_project_object per workspace root within this LeaderAgent."""
+        key = str(workspace.root)
+        if key not in self._project_obj_cache:
+            self._project_obj_cache[key] = build_project_object(workspace)
+        return self._project_obj_cache[key]
 
     def bind(self, usage: Any, memory: ProjectMemory | None) -> None:
         """Attach the run's token tracker and project memory after construction."""
@@ -306,9 +320,10 @@ class LeaderAgent:
         goal: str,
         workspace: WorkspaceManager,
         attachments: list[AttachmentRef] | None = None,
+        recent_goals: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Inspect the Project Object and clarify the human's goal before task planning."""
-        project_obj = build_project_object(workspace)
+        project_obj = self._get_project_object(workspace)
         attached_block = ""
         if attachments:
             items = [
@@ -333,7 +348,12 @@ class LeaderAgent:
                 "PROJECT OBJECT (manifests, stack, symbols, files):\n"
                 f"{json.dumps(project_obj, indent=2)[:14000]}\n"
             )
-        prompt = f"HUMAN GOAL:\n{goal}\n\n{project_block}{attached_block}"
+        recent_block = (
+            f"\nRECENT GOALS ON THIS WORKSPACE (for follow-up context):\n{json.dumps(recent_goals, indent=2)}\n"
+            if recent_goals
+            else ""
+        )
+        prompt = f"HUMAN GOAL:\n{goal}\n{recent_block}\n{project_block}{attached_block}"
         ctx: dict[str, Any] = {
             "phase": "leader_understand",
             "workspace_dir": self.workspace_dir or str(workspace.root),
@@ -361,10 +381,16 @@ class LeaderAgent:
         workspace: WorkspaceManager | None = None,
         attachments: list[AttachmentRef] | None = None,
         deep_mode: bool = True,
+        recent_goals: list[dict[str, str]] | None = None,
+        clarify_if_unclear: bool = True,
+        force_plan: bool = False,
     ) -> tuple[str, list[AgentTask]]:
         """Ask the Leader model to analyze files, expand roles if needed, and build a conflict-free plan."""
         self.last_added_roles = []
         self.last_answer = ""
+        self.last_questions = []
+        self.last_project_purpose = ""
+        self.last_goal_understanding = ""
         staff_summary = [
             {
                 "id": s.id,
@@ -389,12 +415,16 @@ class LeaderAgent:
             ]
             attached_block = f"\nATTACHED USER FILES:\n{json.dumps(summary_items, indent=2)}\n"
 
+        project_obj = self._get_project_object(workspace) if workspace is not None else {}
         detected_stack = (
-            detect_project_stack(workspace.root, workspace_files)
-            if workspace is not None
-            else []
+            list(project_obj.get("stack") or [])
+            if project_obj
+            else (
+                detect_project_stack(workspace.root, workspace_files)
+                if workspace is not None
+                else []
+            )
         )
-        project_obj = build_project_object(workspace) if workspace is not None else {}
 
         host_os = "Windows (cmd.exe — NEVER use POSIX commands like 'test -f', 'rm', or 'grep')" if os.name == "nt" else os.name
         digest = self._memory_digest(workspace, project_obj) if project_obj else ""
@@ -410,8 +440,28 @@ class LeaderAgent:
                 "ALREADY REVIEWED & APPROVED, UNCHANGED SINCE (do not re-read or re-inspect these unless the "
                 f"goal needs them):\n{json.dumps(reviewed)}\n\n"
             )
+        recent_block = (
+            f"RECENT GOALS ON THIS WORKSPACE (for follow-up context):\n{json.dumps(recent_goals, indent=2)}\n\n"
+            if recent_goals
+            else ""
+        )
+        mode_note = ""
+        if force_plan:
+            mode_note = (
+                "CRITICAL EXECUTION INSTRUCTION: The human ALREADY replied or clicked 'Proceed Anyway'. "
+                "Do NOT ask clarifying questions or return empty tasks. Pick concrete sensible changes inside the existing "
+                "project files and return a valid non-empty 'tasks' plan now.\n\n"
+            )
+        elif not clarify_if_unclear:
+            mode_note = (
+                "AUTONOMOUS MODE (`Ask Clarify` is OFF): For open-ended goals (like 'change ui', 'improve design', "
+                "'refactor', or 'optimize'), do NOT stop to ask questions — pick the highest-value sensible improvements "
+                "across the existing workspace files and return concrete Staff 'tasks' right away!\n\n"
+            )
         base_prompt = (
             f"GOAL:\n{goal}\n\n"
+            f"{mode_note}"
+            f"{recent_block}"
             f"HOST_OS: {host_os}\n"
             f"DETECTED PROJECT STACK: {json.dumps(detected_stack or ['New/Unspecified — follow language requested in GOAL'])}\n\n"
             f"{memory_block}"
@@ -432,7 +482,7 @@ class LeaderAgent:
 
         skill_history: list[dict[str, Any]] = []
         if workspace is not None:
-            pre_read_budget = max(5, min(8, self.team.max_skill_steps)) if deep_mode else min(3, self.team.max_skill_steps)
+            pre_read_budget = max(4, min(6, self.team.max_skill_steps)) if deep_mode else min(2, self.team.max_skill_steps)
             if digest and self.memory_was_fresh:
                 # Project already understood (MEMORY.md matches its structure): far fewer inspection calls.
                 pre_read_budget = min(pre_read_budget, 2)
@@ -483,11 +533,39 @@ class LeaderAgent:
                         self.last_added_roles.append(added)
 
             plan_summary = str(raw.get("plan_summary", "Leader plan created."))
+            if raw.get("project_purpose"):
+                self.last_project_purpose = str(raw.get("project_purpose", "")).strip()
+            if raw.get("goal_understanding"):
+                self.last_goal_understanding = str(raw.get("goal_understanding", "")).strip()
             raw_tasks = raw.get("tasks", [])
             answer = str(raw.get("answer") or "").strip()
-            if isinstance(raw_tasks, list) and not raw_tasks and answer:
-                self.last_answer = answer  # question/report goal: no Staff work needed
-                return plan_summary, []
+            raw_questions = raw.get("questions") or raw.get("clarify_questions") or []
+            questions = (
+                [str(q).strip() for q in raw_questions if str(q).strip()][:3]
+                if isinstance(raw_questions, list)
+                else []
+            )
+            if isinstance(raw_tasks, list) and not raw_tasks:
+                if force_plan:
+                    if answer and "question" not in answer.lower() and "?" not in answer:
+                        self.last_answer = answer
+                        return plan_summary, []
+                    last_error = (
+                        "Human clicked Proceed Anyway — do NOT ask questions or return empty tasks. "
+                        "Choose concrete improvements on existing workspace files and return non-empty 'tasks'."
+                    )
+                    continue
+                if questions:
+                    self.last_questions = questions
+                    return plan_summary, []
+                if answer:
+                    self.last_answer = answer  # question/report goal: no Staff work needed
+                    return plan_summary, []
+                if attempt == 1 and plan_summary.strip() and plan_summary.strip() != "Leader plan created.":
+                    self.last_questions = [
+                        f"{plan_summary.strip()} Please clarify the exact change, language, or target files you want."
+                    ]
+                    return plan_summary, []
             if not isinstance(raw_tasks, list) or not raw_tasks:
                 last_error = "Plan must include a non-empty 'tasks' list."
                 continue

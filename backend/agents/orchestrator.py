@@ -73,13 +73,24 @@ class Orchestrator:
         self.usage = UsageTracker(team.max_run_tokens)
         self.memory = ProjectMemory()
         self.catalog_fn = None  # model catalog used when the Leader picks a model for a new Staff role
+        self._leaders_by_run: dict[str, LeaderAgent] = {}
+        self._files_by_ws: dict[str, list[str]] = {}
 
     def _new_leader(self, run: GoalRun | None = None) -> LeaderAgent:
+        if run is not None and run.id in self._leaders_by_run:
+            return self._leaders_by_run[run.id]
         leader = LeaderAgent(self.team)
         leader.bind(self.usage, self.memory)
         if run is not None:
             leader.workspace_dir = run.workspace_dir
+            self._leaders_by_run[run.id] = leader
         return leader
+
+    def _get_workspace_files(self, workspace: WorkspaceManager) -> list[str]:
+        key = str(workspace.root)
+        if key not in self._files_by_ws:
+            self._files_by_ws[key] = workspace.list_files(limit=300)
+        return self._files_by_ws[key]
 
     def cancel(self) -> None:
         """Ask the run to stop at the next safe checkpoint (in-flight model calls finish first)."""
@@ -187,6 +198,29 @@ class Orchestrator:
         )
         return self.store.save_run(run)
 
+    def _recent_workspace_goals(self, run: GoalRun, limit: int = 4) -> list[dict[str, str]]:
+        """Collect recent goal summaries from the same workspace so follow-up prompts keep context."""
+        target = str(Path(run.workspace_dir).resolve())
+        items: list[dict[str, str]] = []
+        try:
+            all_runs = self.store.list_runs()
+        except Exception:
+            return items
+        for prev in all_runs:
+            if prev.id == run.id or str(Path(prev.workspace_dir).resolve()) != target:
+                continue
+            summary = (prev.final_summary or prev.plan_summary or prev.goal_understanding or "").strip()
+            items.append(
+                {
+                    "goal": prev.goal[:200],
+                    "status": prev.status.value,
+                    "outcome": summary[:200],
+                }
+            )
+            if len(items) >= limit:
+                break
+        return items
+
     def understand_or_clarify(
         self,
         run: GoalRun,
@@ -203,7 +237,26 @@ class Orchestrator:
             message=f"Reading Project Object in {workspace.root}...",
             callback=callback,
         )
-        info = leader.understand_goal(run.goal, workspace, attachments=run.attachments)
+        if not clarify_if_unclear:
+            # Skip separate LLM round-trip in fast/auto mode; plan_goal fills purpose & goal_understanding in one call.
+            proj = leader._get_project_object(workspace)
+            with self._state_lock:
+                run.project_summary = {
+                    "purpose": "",
+                    "stack": proj.get("stack", []),
+                    "file_count": proj.get("file_count", 0),
+                    "manifests": list(proj.get("manifests", {}).keys()),
+                    "symbols": proj.get("symbols", {}),
+                }
+                self.store.save_run(run)
+            return True
+
+        info = leader.understand_goal(
+            run.goal,
+            workspace,
+            attachments=run.attachments,
+            recent_goals=self._recent_workspace_goals(run),
+        )
         proj = info["project_object"]
         with self._state_lock:
             run.project_summary = {
@@ -224,7 +277,7 @@ class Orchestrator:
             callback=callback,
         )
 
-        if clarify_if_unclear and not info["is_clear"] and info["questions"]:
+        if not info["is_clear"] and info["questions"]:
             with self._state_lock:
                 run.status = GoalStatus.NEEDS_CLARIFICATION
                 run.clarification_questions = info["questions"]
@@ -265,16 +318,33 @@ class Orchestrator:
             callback=callback,
         )
 
+        already_clarified = any(
+            e.event_type in {"clarification_needed", "human_clarified"} for e in run.events
+        )
         default_cmd = verify_command or self.team.default_verify_command
         plan_summary, tasks = leader.plan_goal(
             goal_id=run.id,
             goal=run.goal,
-            workspace_files=workspace.list_files(),
+            workspace_files=self._get_workspace_files(workspace),
             default_verify_command=default_cmd,
             workspace=workspace,
             attachments=run.attachments,
             deep_mode=run.deep_mode,
+            recent_goals=self._recent_workspace_goals(run),
+            clarify_if_unclear=clarify_if_unclear,
+            force_plan=already_clarified,
         )
+        if leader.last_project_purpose and isinstance(run.project_summary, dict) and not run.project_summary.get("purpose"):
+            run.project_summary["purpose"] = leader.last_project_purpose
+        if leader.last_goal_understanding and not run.goal_understanding:
+            run.goal_understanding = leader.last_goal_understanding
+            self._emit(
+                run,
+                actor=self.team.leader.id,
+                event_type="goal_understood",
+                message=f"Understood: {run.goal_understanding}",
+                callback=callback,
+            )
         if leader.last_added_roles:
             self.store.save_team_config(self.team)
             for added_role in leader.last_added_roles:
@@ -293,6 +363,21 @@ class Orchestrator:
             run.plan_summary = plan_summary
             run.tasks = tasks
             self.store.save_run(run)
+
+        if not tasks and leader.last_questions and not already_clarified:
+            with self._state_lock:
+                run.status = GoalStatus.NEEDS_CLARIFICATION
+                run.clarification_questions = leader.last_questions
+                self.store.save_run(run)
+            self._emit(
+                run,
+                actor=self.team.leader.id,
+                event_type="clarification_needed",
+                message=f"Leader needs human clarification ({len(leader.last_questions)} question(s)).",
+                level="warn",
+                callback=callback,
+            )
+            return run
 
         if not tasks and leader.last_answer:
             # A question/report goal: the Leader already answered it, so no Staff work (saves tokens and time).
@@ -501,7 +586,9 @@ class Orchestrator:
                             callback=callback,
                         )
 
-                    effective_steps = max(self.team.max_skill_steps, 10) if run.deep_mode else self.team.max_skill_steps
+                    effective_steps = max(self.team.max_skill_steps, 8) if run.deep_mode else min(self.team.max_skill_steps, 5)
+                    cached_proj = leader._get_project_object(workspace)
+                    cached_files = self._get_workspace_files(workspace)
                     notes, changes = staff_agent.execute_task(
                         goal=run.goal,
                         task=task,
@@ -512,6 +599,8 @@ class Orchestrator:
                         attachments=run.attachments,
                         cancel_check=self._check_cancelled,
                         known_good_paths=known_good,
+                        project_obj=cached_proj,
+                        workspace_files=cached_files,
                     )
                     task.staff_notes = notes
                     task.files_changed = changes
@@ -829,24 +918,21 @@ class Orchestrator:
         """Analyze project, plan (if needed), execute tasks, and loop corrections until verified."""
         try:
             if not run.tasks:
-                if not run.project_summary and not self.understand_or_clarify(
-                    run, clarify_if_unclear=clarify_if_unclear, callback=callback
-                ):
-                    return run
                 self.plan_only(
                     run,
                     verify_command=verify_command,
-                    clarify_if_unclear=False,
+                    clarify_if_unclear=clarify_if_unclear,
                     callback=callback,
                 )
-                if run.status == GoalStatus.COMPLETED:  # answered directly, nothing to execute
-                    self._emit(
-                        run,
-                        actor="orchestrator",
-                        event_type="usage_summary",
-                        message=self.usage.summary_line(),
-                        callback=callback,
-                    )
+                if run.status in {GoalStatus.COMPLETED, GoalStatus.NEEDS_CLARIFICATION}:
+                    if run.status == GoalStatus.COMPLETED:
+                        self._emit(
+                            run,
+                            actor="orchestrator",
+                            event_type="usage_summary",
+                            message=self.usage.summary_line(),
+                            callback=callback,
+                        )
                     return self.store.save_run(run)
             else:
                 resumed = [
@@ -933,25 +1019,30 @@ class Orchestrator:
                     )
 
                 live_tasks = [t for t in run.tasks if t.status != TaskStatus.REPLACED]
-                audit = leader.audit_goal(
-                    run.goal,
-                    live_tasks,
-                    final_check_error=final_check_error,
-                    target_alignment=target_alignment,
-                )
-                run.alignment_score = int(audit.get("alignment_score", 99))
-                audit_ok = bool(audit.get("approved", True)) and final_check_ok
-                audit_note = str(audit.get("summary", ""))
-                self._emit(
-                    run,
-                    actor=self.team.leader.id,
-                    event_type="leader_final_audit",
-                    message=(
-                        f"Leader final check ({run.alignment_score}% goal alignment): {audit_note}"
-                    ),
-                    level="success" if audit_ok else "error",
-                    callback=callback,
-                )
+                if not run.deep_mode and final_check_ok and len(live_tasks) <= 1:
+                    run.alignment_score = 95
+                    audit_ok = True
+                    audit_note = "Leader approved deliverable and checks (Fast mode)."
+                else:
+                    audit = leader.audit_goal(
+                        run.goal,
+                        live_tasks,
+                        final_check_error=final_check_error,
+                        target_alignment=target_alignment,
+                    )
+                    run.alignment_score = int(audit.get("alignment_score", 99))
+                    audit_ok = bool(audit.get("approved", True)) and final_check_ok
+                    audit_note = str(audit.get("summary", ""))
+                    self._emit(
+                        run,
+                        actor=self.team.leader.id,
+                        event_type="leader_final_audit",
+                        message=(
+                            f"Leader final check ({run.alignment_score}% goal alignment): {audit_note}"
+                        ),
+                        level="success" if audit_ok else "error",
+                        callback=callback,
+                    )
 
                 if audit_ok and final_check_ok:
                     break

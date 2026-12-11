@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import difflib
 from pathlib import Path
 
@@ -23,9 +24,27 @@ IGNORED_DIRS = {
     ".agentctl_state",
     ".agentctl_worktrees",
     ".pytest_cache",
+    ".next",
+    ".nuxt",
+    ".output",
+    ".cache",
+    "coverage",
     "dist",
     "build",
+    "target",
 }
+
+
+def _is_data_volume_dir(dirpath: Path) -> bool:
+    """Detect runtime DB storage directories (e.g. Postgres data volumes) so they don't flood scans."""
+    try:
+        if (dirpath / "PG_VERSION").is_file():
+            return True
+        if (dirpath / "pg_wal").is_dir() and (dirpath / "pg_xact").is_dir():
+            return True
+    except OSError:
+        return False
+    return False
 
 
 class WorkspaceManager:
@@ -50,21 +69,41 @@ class WorkspaceManager:
         return target
 
     def list_files(self, limit: int = 500, prefix: str = "") -> list[str]:
-        """List relative file paths in the workspace, skipping ignored directories."""
+        """List relative file paths breadth-first, skipping ignored/DB-volume directories."""
         results: list[str] = []
         if not self.root.exists():
             return results
         norm_prefix = prefix.strip().replace("\\", "/").lstrip("./").lstrip("/")
-        for path in sorted(self.root.rglob("*")):
-            if any(part in IGNORED_DIRS for part in path.parts):
+        queue: deque[Path] = deque([self.root])
+        while queue and len(results) < limit:
+            current = queue.popleft()
+            try:
+                entries = sorted(current.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
                 continue
-            if path.is_file():
-                rel = path.relative_to(self.root).as_posix()
-                if norm_prefix and not rel.startswith(norm_prefix):
+            subdirs: list[Path] = []
+            for entry in entries:
+                name = entry.name
+                if name in IGNORED_DIRS:
                     continue
-                results.append(rel)
-                if len(results) >= limit:
-                    break
+                if entry.is_dir():
+                    if _is_data_volume_dir(entry):
+                        continue
+                    # When prefix is scoped to a subfolder, skip unrelated top-level subtrees
+                    rel_dir = entry.relative_to(self.root).as_posix()
+                    if norm_prefix and not (
+                        rel_dir.startswith(norm_prefix) or norm_prefix.startswith(rel_dir + "/")
+                    ):
+                        continue
+                    subdirs.append(entry)
+                elif entry.is_file():
+                    rel = entry.relative_to(self.root).as_posix()
+                    if norm_prefix and not rel.startswith(norm_prefix):
+                        continue
+                    results.append(rel)
+                    if len(results) >= limit:
+                        break
+            queue.extend(subdirs)
         return results
 
     def read_file(

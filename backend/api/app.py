@@ -524,6 +524,20 @@ def create_app(
                     message=f"Clarification provided: {answer}",
                 )
             )
+        elif req.proceed:
+            if "Proceed autonomously without asking further" not in run.goal:
+                run.goal = (
+                    f"{run.goal}\n\nHuman instruction: Proceed autonomously without asking further "
+                    "clarification questions — choose concrete sensible improvements in the project now."
+                )
+            run.events.append(
+                EventLog(
+                    level="info",
+                    actor="human",
+                    event_type="human_clarified",
+                    message="Human clicked Proceed Anyway — planning concrete tasks autonomously.",
+                )
+            )
         run.clarification_questions = []
         run.status = GoalStatus.PLANNING
         store.save_run(run)

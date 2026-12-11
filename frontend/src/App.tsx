@@ -247,7 +247,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [clarifyFirst, setClarifyFirst] = useState(false);
   const [autoApprove, setAutoApprove] = useState(true);
-  const [deepMode, setDeepMode] = useState(true);
+  const [deepMode, setDeepMode] = useState(false);
   const [clarifyAnswer, setClarifyAnswer] = useState("");
   const [bossNote, setBossNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -379,7 +379,7 @@ export default function App() {
         plan_only: planOnly,
         verify_command: verifyCmd.trim() || undefined,
         attachment_ids: customGoal ? [] : attachments.map((a) => a.id),
-        clarify_if_unclear: customGoal || autoApprove ? false : clarifyFirst,
+        clarify_if_unclear: customGoal ? false : clarifyFirst,
         auto_approve: customGoal ? true : autoApprove,
         deep_mode: customGoal ? true : deepMode,
       });
@@ -2179,33 +2179,27 @@ export default function App() {
                 )}
               </div>
               <label
-                title={
-                  autoApprove
-                    ? "Disabled while Auto-Approve is ON (zero prompts end-to-end)"
-                    : "Pause and ask clarification questions before starting if your goal is short or unclear"
-                }
+                title="Pause and ask clarification questions before planning if your goal is short or unclear"
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
                   gap: 5,
                   fontSize: "0.78rem",
                   whiteSpace: "nowrap",
-                  cursor: autoApprove ? "not-allowed" : "pointer",
-                  opacity: autoApprove ? 0.45 : 1,
+                  cursor: "pointer",
                 }}
               >
                 <input
                   type="checkbox"
                   autoComplete="off"
                   style={{ width: "auto" }}
-                  disabled={autoApprove}
-                  checked={!autoApprove && clarifyFirst}
+                  checked={clarifyFirst}
                   onChange={(e) => setClarifyFirst(e.target.checked)}
                 />
                 Ask Clarify
               </label>
               <label
-                title="Auto-approve end-to-end AFTER Leader checks all Staff tasks (zero questions or prompts)"
+                title="Auto-approve end-to-end AFTER Leader checks all Staff tasks"
                 style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "0.78rem", whiteSpace: "nowrap", cursor: "pointer" }}
               >
                 <input
@@ -2213,11 +2207,7 @@ export default function App() {
                   autoComplete="off"
                   style={{ width: "auto" }}
                   checked={autoApprove}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setAutoApprove(next);
-                    if (next) setClarifyFirst(false);
-                  }}
+                  onChange={(e) => setAutoApprove(e.target.checked)}
                 />
                 Auto-Approve
               </label>
