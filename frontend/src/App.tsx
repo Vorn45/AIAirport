@@ -849,8 +849,13 @@ export default function App() {
     <div className={`shell ${view === "threads" ? "" : "wide"}`}>
       {/* LEFT SIDEBAR */}
       <aside className="sidebar">
-        <div className="brand-box">
-          <h1>AIAirport</h1>
+        <div className="brand-box" style={{ display: "flex", flexDirection: "column", alignItems: "center", textAlign: "center", gap: 4 }}>
+          <img
+            src="/favicon.svg"
+            alt="AIAirport logo"
+            style={{ width: 64, height: 53, display: "block" }}
+          />
+          <h1 style={{ fontSize: "1.18rem", letterSpacing: "-0.02em" }}>AIAirport</h1>
           <p>
             Leader &amp; Staff Control &middot; {healthText}
           </p>
