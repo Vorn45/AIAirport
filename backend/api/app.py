@@ -1,0 +1,524 @@
+"""FastAPI REST & SSE server for controlling Leader-and-Staff agent runs."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from pathlib import Path
+import subprocess
+import sys
+import threading
+from typing import AsyncGenerator
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from backend import __version__
+from backend.agents.leader import LeaderAgent
+from backend.agents.orchestrator import Orchestrator
+from backend.agents.roles import default_team_config
+from backend.config import settings
+from backend.control.conflict_guard import ConflictGuard
+from backend.control.metrics import (
+    browse_computer_folders,
+    compute_role_performance,
+    inspect_project_workspace,
+)
+from backend.control.skills import SKILL_CATALOG
+from backend.control.store import StateStore
+from backend.control.workspace import WorkspaceManager
+from backend.models import (
+    AgentRole,
+    AttachmentRef,
+    CreateGoalRequest,
+    EventLog,
+    FileLock,
+    GoalRun,
+    GoalStatus,
+    ProviderName,
+    ReviewDecision,
+    RoleType,
+    TaskStatus,
+    TeamConfig,
+)
+from backend.providers import create_provider
+from backend.providers.cli_provider import detect_installed_clis, resolve_cli_executable
+
+
+class ManualReviewRequest(BaseModel):
+    approved: bool
+    feedback: str = ""
+
+
+class UploadFileItem(BaseModel):
+    filename: str
+    content_type: str = "application/octet-stream"
+    content_base64: str
+
+
+class UploadBatchRequest(BaseModel):
+    files: list[UploadFileItem]
+
+
+class ClarifyRunRequest(BaseModel):
+    answer: str = ""
+    proceed: bool = True
+
+
+class UpdateProviderKeysRequest(BaseModel):
+    anthropic_api_key: str | None = None
+    gemini_api_key: str | None = None
+    openai_api_key: str | None = None
+    openai_base_url: str | None = None
+
+
+class TestProviderRequest(BaseModel):
+    provider: ProviderName
+    model: str = "gemini-3.5-flash-lite"
+    cli_command: str = ""
+
+
+class CliLoginRequest(BaseModel):
+    cli_name: str
+
+
+class LearnWorkspaceRequest(BaseModel):
+    path: str = ""
+    apply_to_team: bool = False
+
+
+def _write_env_file(env_path: Path) -> None:
+    lines = [
+        f"GEMINI_API_KEY={settings.gemini_api_key}",
+        f"ANTHROPIC_API_KEY={settings.anthropic_api_key}",
+        f"OPENAI_API_KEY={settings.openai_api_key}",
+        f"OPENAI_BASE_URL={settings.openai_base_url}",
+        f"AGENTCTL_STATE_DIR={settings.agentctl_state_dir}",
+        f"AGENTCTL_DEFAULT_WORKSPACE={settings.agentctl_default_workspace}",
+        "",
+    ]
+    env_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def create_app(
+    state_dir: str | Path | None = None,
+    default_workspace: str | Path | None = None,
+    env_file: str | Path | None = None,
+) -> FastAPI:
+    """Create and configure the FastAPI application."""
+    resolved_state = Path(state_dir).resolve() if state_dir else settings.state_path()
+    resolved_ws = (
+        Path(default_workspace).resolve()
+        if default_workspace
+        else Path(settings.agentctl_default_workspace).resolve()
+    )
+    resolved_env = Path(env_file).resolve() if env_file else (Path.cwd() / ".env").resolve()
+    store = StateStore(resolved_state)
+    guard = ConflictGuard(store.load_locks())
+
+    # Seed team config if not present yet
+    fallback_yaml = Path.cwd() / "team.example.yaml"
+    if store.load_team_config(fallback_yaml) is None:
+        store.save_team_config(default_team_config())
+
+    app = FastAPI(
+        title="Agent Control API",
+        version=__version__,
+        description="Structured Leader-and-Staff multi-agent control plane.",
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def _get_team() -> TeamConfig:
+        team = store.load_team_config(fallback_yaml)
+        return team or default_team_config()
+
+    @app.get("/api/health")
+    def health() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "version": __version__,
+            "state_dir": str(resolved_state),
+            "default_workspace": str(resolved_ws),
+        }
+
+    @app.get("/api/clis")
+    def list_clis() -> dict[str, dict[str, str | bool]]:
+        return detect_installed_clis()
+
+    @app.get("/api/skills")
+    def list_skills() -> dict[str, dict[str, str]]:
+        return SKILL_CATALOG
+
+    @app.get("/api/providers/status")
+    def providers_status() -> dict[str, object]:
+        return {
+            "api_keys": {
+                "anthropic": bool(settings.anthropic_api_key.strip()),
+                "gemini": bool(settings.gemini_api_key.strip()),
+                "openai": bool(settings.openai_api_key.strip()),
+            },
+            "openai_base_url": settings.openai_base_url,
+            "clis": detect_installed_clis(),
+        }
+
+    @app.post("/api/providers/keys")
+    def update_provider_keys(req: UpdateProviderKeysRequest) -> dict[str, object]:
+        if req.anthropic_api_key is not None and req.anthropic_api_key.strip():
+            settings.anthropic_api_key = req.anthropic_api_key.strip()
+        if req.gemini_api_key is not None and req.gemini_api_key.strip():
+            settings.gemini_api_key = req.gemini_api_key.strip()
+        if req.openai_api_key is not None and req.openai_api_key.strip():
+            settings.openai_api_key = req.openai_api_key.strip()
+        if req.openai_base_url is not None and req.openai_base_url.strip():
+            settings.openai_base_url = req.openai_base_url.strip()
+        _write_env_file(resolved_env)
+        return providers_status()
+
+    @app.post("/api/providers/test")
+    def test_provider_connection(req: TestProviderRequest) -> dict[str, object]:
+        role = AgentRole(
+            id="probe",
+            name="Probe",
+            role_type=RoleType.LEADER,
+            provider=req.provider,
+            model=req.model,
+            cli_command=req.cli_command,
+        )
+        try:
+            res = create_provider(role).complete_json(
+                "Return JSON only.",
+                'Reply with a JSON object having key "ok" set to true.',
+            )
+            return {"ok": True, "response": res}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @app.post("/api/clis/login")
+    def launch_cli_login(req: CliLoginRequest) -> dict[str, object]:
+        """Open the official interactive terminal sign-in for an installed CLI (agy, claude, codex)."""
+        name = req.cli_name.strip().lower()
+        login_args: dict[str, list[str]] = {
+            "agy": [],
+            "claude": ["login"],
+            "codex": ["login"],
+        }
+        if name not in login_args:
+            raise HTTPException(
+                status_code=400,
+                detail="Account sign-in terminal is supported for: agy, claude, codex.",
+            )
+        exe = resolve_cli_executable(name)
+        if exe is None:
+            return {
+                "launched": False,
+                "error": f"CLI '{name}' is not installed on this machine yet.",
+            }
+        args = [exe, *login_args[name]]
+        try:
+            if sys.platform == "win32":
+                cmd_str = subprocess.list2cmdline(args)
+                subprocess.Popen(
+                    ["cmd", "/c", "start", f"{name} Sign In", "cmd", "/k", cmd_str],
+                    shell=False,
+                )
+            else:
+                subprocess.Popen(args)
+            return {
+                "launched": True,
+                "message": f"Opened terminal for '{name}' sign-in. Complete login there, then click Test Role.",
+            }
+        except Exception as exc:
+            return {"launched": False, "error": str(exc)}
+
+    @app.get("/api/performance")
+    def get_performance() -> dict[str, object]:
+        return compute_role_performance(_get_team(), store.list_runs())
+
+    @app.get("/api/workspace/inspect")
+    def inspect_workspace(path: str = Query(default="")) -> dict[str, object]:
+        target = path.strip() or str(resolved_ws)
+        return inspect_project_workspace(target, _get_team())
+
+    @app.post("/api/workspace/learn-roles")
+    def learn_workspace_roles(req: LearnWorkspaceRequest) -> dict[str, object]:
+        """Have Tech Lead read the selected project and design conflict-free Staff roles for it."""
+        target_str = req.path.strip() or str(resolved_ws)
+        target_path = Path(target_str).resolve()
+        if not target_path.exists() or not target_path.is_dir():
+            raise HTTPException(status_code=404, detail=f"Project folder not found: {target_path}")
+        team = _get_team()
+        ws = WorkspaceManager(target_path, guard)
+        try:
+            learned = LeaderAgent(team).learn_and_design_roles(ws)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Leader failed to learn project: {exc}") from exc
+
+        if req.apply_to_team:
+            team.staff = learned["suggested_staff"]
+            if learned.get("suggested_verify_command"):
+                team.default_verify_command = str(learned["suggested_verify_command"])
+            store.save_team_config(team)
+        return {
+            **learned,
+            "applied": req.apply_to_team,
+            "team": team,
+        }
+
+    @app.get("/api/filesystem/browse")
+    def browse_filesystem(path: str = Query(default="")) -> dict[str, object]:
+        return browse_computer_folders(path=path, default_workspace=resolved_ws)
+
+    @app.post("/api/filesystem/native-pick")
+    def native_folder_pick(initial_dir: str = Query(default="")) -> dict[str, object]:
+        """Open a native OS folder picker dialog on the host machine."""
+        start = initial_dir.strip() or str(resolved_ws)
+        script = (
+            "import sys, tkinter as tk; from tkinter import filedialog; "
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+            "p = filedialog.askdirectory(initialdir=sys.argv[1], title='Select Project Folder'); "
+            "r.destroy(); print(p or '')"
+        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script, start],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            chosen = proc.stdout.strip()
+            return {"selected": chosen, "cancelled": chosen == ""}
+        except Exception as exc:
+            return {"selected": "", "cancelled": True, "error": str(exc)}
+
+    @app.get("/api/team", response_model=TeamConfig)
+    def get_team() -> TeamConfig:
+        return _get_team()
+
+    @app.put("/api/team", response_model=TeamConfig)
+    def update_team(team: TeamConfig) -> TeamConfig:
+        store.save_team_config(team)
+        return team
+
+    @app.get("/api/runs", response_model=list[GoalRun])
+    def list_runs() -> list[GoalRun]:
+        return store.list_runs()
+
+    @app.get("/api/runs/{run_id}", response_model=GoalRun)
+    def get_run(run_id: str) -> GoalRun:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        return run
+
+    @app.delete("/api/runs/{run_id}")
+    def delete_run(run_id: str) -> dict[str, bool]:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        for t in run.tasks:
+            guard.release_locks(t.id)
+        store.save_locks(guard.active_locks)
+        deleted = store.delete_run(run_id)
+        return {"deleted": deleted}
+
+    @app.post("/api/uploads", response_model=list[AttachmentRef])
+    def upload_files(req: UploadBatchRequest) -> list[AttachmentRef]:
+        saved: list[AttachmentRef] = []
+        for item in req.files:
+            try:
+                raw_bytes = base64.b64decode(item.content_base64)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Invalid base64 for '{item.filename}': {exc}"
+                ) from exc
+            saved.append(store.save_upload(item.filename, item.content_type, raw_bytes))
+        return saved
+
+    @app.post("/api/runs", response_model=GoalRun)
+    def create_run(req: CreateGoalRequest) -> GoalRun:
+        if not req.goal.strip():
+            raise HTTPException(status_code=400, detail="Goal must not be empty.")
+        team = _get_team()
+        orchestrator = Orchestrator(team=team, store=store, guard=guard)
+        ws = Path(req.workspace_dir).resolve() if req.workspace_dir else resolved_ws
+        attachments: list[AttachmentRef] = []
+        for aid in req.attachment_ids:
+            ref = store.get_upload(aid)
+            if ref is not None:
+                attachments.append(ref)
+        run = orchestrator.create_run(
+            goal=req.goal.strip(),
+            workspace_dir=ws,
+            attachments=attachments,
+            auto_approve=req.auto_approve,
+        )
+
+        verify_cmd = req.verify_command or ""
+        if req.plan_only:
+            return orchestrator.plan_only(
+                run,
+                verify_command=verify_cmd,
+                clarify_if_unclear=req.clarify_if_unclear,
+            )
+
+        if req.execute:
+            worker = threading.Thread(
+                target=orchestrator.execute_run,
+                args=(run, verify_cmd, req.clarify_if_unclear),
+                daemon=True,
+            )
+            worker.start()
+        return run
+
+    @app.post("/api/runs/{run_id}/clarify", response_model=GoalRun)
+    def clarify_run(run_id: str, req: ClarifyRunRequest) -> GoalRun:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        answer = req.answer.strip()
+        if answer:
+            run.goal = f"{run.goal}\n\nHuman clarification: {answer}"
+            run.events.append(
+                EventLog(
+                    level="info",
+                    actor="human",
+                    event_type="human_clarified",
+                    message=f"Clarification provided: {answer}",
+                )
+            )
+        run.clarification_questions = []
+        run.status = GoalStatus.PLANNING
+        store.save_run(run)
+        if req.proceed:
+            team = _get_team()
+            orchestrator = Orchestrator(team=team, store=store, guard=guard)
+            worker = threading.Thread(
+                target=orchestrator.execute_run,
+                args=(run, "", False),
+                daemon=True,
+            )
+            worker.start()
+        return run
+
+    @app.post("/api/runs/{run_id}/execute", response_model=GoalRun)
+    def execute_existing_run(run_id: str) -> GoalRun:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        team = _get_team()
+        orchestrator = Orchestrator(team=team, store=store, guard=guard)
+        worker = threading.Thread(
+            target=orchestrator.execute_run,
+            args=(run, ""),
+            daemon=True,
+        )
+        worker.start()
+        return run
+
+    @app.post("/api/runs/{run_id}/approve-all", response_model=GoalRun)
+    def approve_all_run(run_id: str) -> GoalRun:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        unapproved = [t.id for t in run.tasks if t.status != TaskStatus.APPROVED]
+        if unapproved:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Leader has not approved all tasks yet: {unapproved}",
+            )
+        run.status = GoalStatus.COMPLETED
+        run.final_summary = (
+            f"Goal completed (Boss approved after Leader checks): "
+            f"{len(run.tasks)}/{len(run.tasks)} tasks approved."
+        )
+        run.events.append(
+            EventLog(
+                level="success",
+                actor="boss",
+                event_type="boss_approved_all",
+                message=run.final_summary,
+            )
+        )
+        return store.save_run(run)
+
+    @app.post("/api/runs/{run_id}/tasks/{task_id}/review", response_model=GoalRun)
+    def manual_review_task(run_id: str, task_id: str, req: ManualReviewRequest) -> GoalRun:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        task = next((t for t in run.tasks if t.id == task_id), None)
+        if task is None:
+            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
+
+        task.review = ReviewDecision(
+            approved=req.approved,
+            feedback=req.feedback.strip()
+            or ("Approved by Boss." if req.approved else "Boss requested revisions."),
+        )
+        task.status = TaskStatus.APPROVED if req.approved else TaskStatus.CHANGES_REQUESTED
+        if req.approved:
+            guard.release_locks(task.id)
+            store.save_locks(guard.active_locks)
+        run.events.append(
+            EventLog(
+                level="success" if req.approved else "warn",
+                actor="boss",
+                event_type="boss_review",
+                task_id=task.id,
+                message=f"Boss {'APPROVED' if req.approved else 'REJECTED'} '{task.title}': {task.review.feedback}",
+            )
+        )
+        if all(t.status == TaskStatus.APPROVED for t in run.tasks):
+            run.status = GoalStatus.COMPLETED
+            run.final_summary = f"Goal completed: {len(run.tasks)}/{len(run.tasks)} tasks approved."
+        return store.save_run(run)
+
+    @app.get("/api/locks", response_model=list[FileLock])
+    def list_locks() -> list[FileLock]:
+        return guard.active_locks
+
+    @app.delete("/api/locks/{task_id}")
+    def release_task_lock(task_id: str) -> dict[str, int]:
+        released = guard.release_locks(task_id)
+        store.save_locks(guard.active_locks)
+        return {"released": released}
+
+    @app.get("/api/runs/{run_id}/events")
+    async def stream_run_events(run_id: str) -> StreamingResponse:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+
+        async def event_generator() -> AsyncGenerator[str, None]:
+            sent = 0
+            while True:
+                current = store.get_run(run_id)
+                if current is None:
+                    break
+                while sent < len(current.events):
+                    evt = current.events[sent]
+                    sent += 1
+                    yield f"data: {evt.model_dump_json()}\n\n"
+                if current.status.value in {"completed", "failed"}:
+                    yield f"event: done\ndata: {current.status.value}\n\n"
+                    break
+                await asyncio.sleep(0.4)
+
+        return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+    frontend_dist = Path.cwd() / "frontend" / "dist"
+    if frontend_dist.exists():
+        app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="frontend")
+
+    return app
+
+
+app = create_app()

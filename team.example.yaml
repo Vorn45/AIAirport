@@ -1,0 +1,88 @@
+team_name: "Core Engineering Squad"
+max_review_rounds: 2
+default_verify_command: ""
+
+leader:
+  id: "leader"
+  name: "Tech Lead"
+  role_type: "leader"
+  provider: "mock" # Change to: gemini | anthropic | openai | cli | mock
+  model: "gemini-3.5-flash" # Or claude-sonnet-4-20250514 / gpt-4.1
+  description: >
+    Plans the project goal into non-overlapping staff tasks, assigns file ownership
+    boundaries, reviews completed work, and approves final goal completion.
+  allowed_paths:
+    - "**"
+  denied_paths: []
+  can_write_files: false
+
+staff:
+  - id: "backend_dev"
+    name: "Backend Engineer"
+    role_type: "staff"
+    provider: "mock" # Change to: gemini | anthropic | openai | mock
+    model: "gemini-2.5-flash"
+    description: "Owns server code, APIs, business logic, and backend modules."
+    allowed_paths:
+      - "app/**"
+      - "backend/**"
+      - "src/api/**"
+      - "src/server/**"
+      - "*.py"
+    denied_paths:
+      - "frontend/**"
+      - "docs/**"
+      - "tests/**"
+      - "test_*.py"
+    can_write_files: true
+
+  - id: "frontend_dev"
+    name: "Frontend Engineer"
+    role_type: "staff"
+    provider: "mock"
+    model: "gemini-2.5-flash"
+    description: "Owns UI components, client pages, styles, and frontend build files."
+    allowed_paths:
+      - "frontend/**"
+      - "src/ui/**"
+      - "web/**"
+      - "*.html"
+      - "*.css"
+      - "*.js"
+      - "*.jsx"
+      - "*.ts"
+      - "*.tsx"
+    denied_paths:
+      - "backend/**"
+      - "tests/**"
+    can_write_files: true
+
+  - id: "qa_engineer"
+    name: "QA & Verification Engineer"
+    role_type: "staff"
+    provider: "mock"
+    model: "claude-sonnet-4-20250514"
+    description: "Owns automated tests, verification scripts, and quality checks."
+    allowed_paths:
+      - "tests/**"
+      - "test_*.py"
+    denied_paths:
+      - "backend/**"
+      - "frontend/**"
+    can_write_files: true
+
+  - id: "docs_writer"
+    name: "Documentation Specialist"
+    role_type: "staff"
+    provider: "mock"
+    model: "gemini-2.5-flash"
+    description: "Owns README, architecture notes, and usage documentation."
+    allowed_paths:
+      - "docs/**"
+      - "README.md"
+      - "*.md"
+    denied_paths:
+      - "backend/**"
+      - "frontend/**"
+      - "tests/**"
+    can_write_files: true

@@ -1,0 +1,618 @@
+"""Main Orchestrator: coordinates Leader planning, parallel conflict-free Staff work, and verification gates."""
+
+from __future__ import annotations
+
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from pathlib import Path
+import threading
+from typing import Callable
+import uuid
+
+from backend.agents.leader import LeaderAgent
+from backend.agents.staff import StaffAgent
+from backend.control.conflict_guard import (
+    BoundaryViolationError,
+    ConflictGuard,
+    LockConflictError,
+)
+from backend.control.git_worktree import GitWorktreeManager
+from backend.control.store import StateStore
+from backend.control.verifier import Verifier
+from backend.control.workspace import WorkspaceManager
+from backend.models import (
+    AgentTask,
+    AttachmentRef,
+    EventLog,
+    GoalRun,
+    GoalStatus,
+    TaskStatus,
+    TeamConfig,
+)
+
+
+EventCallback = Callable[[GoalRun, EventLog], None]
+
+
+class Orchestrator:
+    """Runs a GoalRun from planning through Staff execution, verification, and Leader approval."""
+
+    def __init__(
+        self,
+        team: TeamConfig,
+        store: StateStore,
+        guard: ConflictGuard | None = None,
+        max_parallel_staff: int = 3,
+    ) -> None:
+        self.team = team
+        self.store = store
+        self.guard = guard or ConflictGuard(store.load_locks())
+        self.max_parallel_staff = max(1, max_parallel_staff)
+        self._state_lock = threading.RLock()
+        self._git_merge_lock = threading.RLock()
+
+    def _emit(
+        self,
+        run: GoalRun,
+        actor: str,
+        event_type: str,
+        message: str,
+        level: str = "info",
+        task_id: str | None = None,
+        callback: EventCallback | None = None,
+    ) -> None:
+        evt = EventLog(
+            level=level,
+            actor=actor,
+            event_type=event_type,
+            message=message,
+            task_id=task_id,
+        )
+        with self._state_lock:
+            run.events.append(evt)
+            self.store.save_locks(self.guard.active_locks)
+            self.store.save_run(run)
+        if callback:
+            callback(run, evt)
+
+    def create_run(
+        self,
+        goal: str,
+        workspace_dir: str | Path,
+        attachments: list[AttachmentRef] | None = None,
+        auto_approve: bool = True,
+    ) -> GoalRun:
+        """Create and persist a new GoalRun."""
+        run_id = f"run-{uuid.uuid4().hex[:8]}"
+        resolved_ws = str(Path(workspace_dir).resolve())
+        run = GoalRun(
+            id=run_id,
+            goal=goal,
+            workspace_dir=resolved_ws,
+            team_name=self.team.team_name,
+            status=GoalStatus.CREATED,
+            auto_approve=auto_approve,
+            attachments=list(attachments or []),
+        )
+        return self.store.save_run(run)
+
+    def understand_or_clarify(
+        self,
+        run: GoalRun,
+        clarify_if_unclear: bool = False,
+        callback: EventCallback | None = None,
+    ) -> bool:
+        """Analyze the Project Object and clarify unclear goals with the human. Returns True if ready to proceed."""
+        workspace = WorkspaceManager(run.workspace_dir, self.guard)
+        leader = LeaderAgent(self.team)
+        self._emit(
+            run,
+            actor=self.team.leader.id,
+            event_type="project_analyzed",
+            message=f"Reading Project Object in {workspace.root}...",
+            callback=callback,
+        )
+        info = leader.understand_goal(run.goal, workspace, attachments=run.attachments)
+        proj = info["project_object"]
+        with self._state_lock:
+            run.project_summary = {
+                "purpose": info["project_purpose"],
+                "stack": proj.get("stack", []),
+                "file_count": proj.get("file_count", 0),
+                "manifests": list(proj.get("manifests", {}).keys()),
+                "symbols": proj.get("symbols", {}),
+            }
+            run.goal_understanding = info["goal_understanding"]
+            self.store.save_run(run)
+
+        self._emit(
+            run,
+            actor=self.team.leader.id,
+            event_type="goal_understood",
+            message=f"Understood: {run.goal_understanding}",
+            callback=callback,
+        )
+
+        if clarify_if_unclear and not info["is_clear"] and info["questions"]:
+            with self._state_lock:
+                run.status = GoalStatus.NEEDS_CLARIFICATION
+                run.clarification_questions = info["questions"]
+                self.store.save_run(run)
+            self._emit(
+                run,
+                actor=self.team.leader.id,
+                event_type="clarification_needed",
+                message=f"Leader needs human clarification ({len(info['questions'])} question(s)).",
+                level="warn",
+                callback=callback,
+            )
+            return False
+        return True
+
+    def plan_only(
+        self,
+        run: GoalRun,
+        verify_command: str = "",
+        clarify_if_unclear: bool = False,
+        callback: EventCallback | None = None,
+    ) -> GoalRun:
+        """Have the Leader decompose the goal into conflict-free Staff tasks without executing them."""
+        if not run.project_summary and not self.understand_or_clarify(
+            run, clarify_if_unclear=clarify_if_unclear, callback=callback
+        ):
+            return run
+
+        workspace = WorkspaceManager(run.workspace_dir, self.guard)
+        leader = LeaderAgent(self.team)
+
+        run.status = GoalStatus.PLANNING
+        self._emit(
+            run,
+            actor=self.team.leader.id,
+            event_type="planning_started",
+            message=f"Leader ({self.team.leader.provider.value}/{self.team.leader.model}) planning goal...",
+            callback=callback,
+        )
+
+        default_cmd = verify_command or self.team.default_verify_command
+        plan_summary, tasks = leader.plan_goal(
+            goal_id=run.id,
+            goal=run.goal,
+            workspace_files=workspace.list_files(),
+            default_verify_command=default_cmd,
+            workspace=workspace,
+            attachments=run.attachments,
+        )
+        with self._state_lock:
+            run.plan_summary = plan_summary
+            run.tasks = tasks
+            self.store.save_run(run)
+
+        self._emit(
+            run,
+            actor=self.team.leader.id,
+            event_type="plan_created",
+            message=f"{plan_summary} ({len(tasks)} tasks assigned with non-overlapping locks)",
+            level="success",
+            callback=callback,
+        )
+        return run
+
+    def _run_single_task(
+        self,
+        run: GoalRun,
+        task: AgentTask,
+        workspace: WorkspaceManager,
+        verifier: Verifier,
+        leader: LeaderAgent,
+        callback: EventCallback | None = None,
+    ) -> None:
+        role = self.team.get_role(task.assigned_role_id)
+        if role is None:
+            task.status = TaskStatus.FAILED
+            task.error = f"Assigned role '{task.assigned_role_id}' not found."
+            return
+
+        staff_agent = StaffAgent(role)
+        feedback = ""
+        wt_mgr = GitWorktreeManager(workspace.root)
+        use_wt = self.team.use_git_worktrees and wt_mgr.is_ready_repo()
+        wt_path: Path | None = None
+        wt_branch = ""
+        task_ws = workspace
+        task_verifier = verifier
+
+        try:
+            # Acquire exclusive file locks before starting work
+            self.guard.acquire_locks(task.id, role, task.owned_paths)
+            self._emit(
+                run,
+                actor=role.id,
+                event_type="lock_acquired",
+                message=f"Locked {task.owned_paths} for '{task.title}'",
+                task_id=task.id,
+                callback=callback,
+            )
+
+            if use_wt:
+                wt_path, wt_branch = wt_mgr.create_worktree(task.id, role.id)
+                task.worktree_branch = wt_branch
+                task_ws = WorkspaceManager(wt_path, self.guard)
+                task_verifier = Verifier(wt_path)
+                self._emit(
+                    run,
+                    actor="git_worktree",
+                    event_type="worktree_created",
+                    message=f"Isolated branch '{wt_branch}' at {wt_path}",
+                    task_id=task.id,
+                    callback=callback,
+                )
+
+            while task.attempts < task.max_attempts:
+                task.attempts += 1
+                task.status = TaskStatus.IN_PROGRESS
+                self._emit(
+                    run,
+                    actor=role.id,
+                    event_type="task_started",
+                    message=f"Attempt {task.attempts}/{task.max_attempts}: executing '{task.title}'",
+                    task_id=task.id,
+                    callback=callback,
+                )
+
+                try:
+                    def _on_skill(skill_name: str, detail: str) -> None:
+                        self._emit(
+                            run,
+                            actor=role.id,
+                            event_type="skill_used",
+                            message=f"Skill {detail}",
+                            task_id=task.id,
+                            callback=callback,
+                        )
+
+                    notes, changes = staff_agent.execute_task(
+                        goal=run.goal,
+                        task=task,
+                        workspace=task_ws,
+                        previous_feedback=feedback,
+                        max_skill_steps=self.team.max_skill_steps,
+                        on_skill=_on_skill,
+                        attachments=run.attachments,
+                    )
+                    task.staff_notes = notes
+                    task.files_changed = changes
+                    task.diff_patch = (
+                        wt_mgr.capture_diff(wt_path)
+                        if wt_path is not None
+                        else task_ws.last_diff
+                    )
+                    task.status = TaskStatus.SUBMITTED
+                    self._emit(
+                        run,
+                        actor=role.id,
+                        event_type="task_submitted",
+                        message=f"Submitted {len(changes)} file change(s): {[c.path for c in changes]}",
+                        task_id=task.id,
+                        callback=callback,
+                    )
+                except (BoundaryViolationError, LockConflictError) as exc:
+                    feedback = f"ROLE/LOCK VIOLATION BLOCKED: {exc}"
+                    task.error = feedback
+                    task.status = TaskStatus.CHANGES_REQUESTED
+                    self._emit(
+                        run,
+                        actor="conflict_guard",
+                        event_type="boundary_violation",
+                        message=feedback,
+                        level="warn",
+                        task_id=task.id,
+                        callback=callback,
+                    )
+                    continue
+
+                # Verification & Leader Check Gate
+                task.status = TaskStatus.CHECKING
+                if task.verify_command:
+                    self._emit(
+                        run,
+                        actor="verifier",
+                        event_type="verify_started",
+                        message=f"Running check: {task.verify_command}",
+                        task_id=task.id,
+                        callback=callback,
+                    )
+                task.verification = task_verifier.run(task.verify_command)
+                if task.verify_command:
+                    self._emit(
+                        run,
+                        actor="verifier",
+                        event_type="verify_finished",
+                        message=(
+                            f"Check {'PASSED' if task.verification.passed else 'FAILED'} "
+                            f"(exit {task.verification.exit_code}, {task.verification.duration_ms}ms)"
+                        ),
+                        level="success" if task.verification.passed else "warn",
+                        task_id=task.id,
+                        callback=callback,
+                    )
+
+                decision = leader.review_task(task, task_ws)
+                task.review = decision
+                if decision.approved:
+                    if wt_path is not None and wt_branch:
+                        with self._git_merge_lock:
+                            wt_mgr.merge_approved(
+                                wt_path,
+                                wt_branch,
+                                f"agentctl({role.id}): {task.title}",
+                            )
+                        self._emit(
+                            run,
+                            actor="git_worktree",
+                            event_type="worktree_merged",
+                            message=f"Merged approved branch '{wt_branch}' into workspace",
+                            level="success",
+                            task_id=task.id,
+                            callback=callback,
+                        )
+                    task.status = TaskStatus.APPROVED
+                    task.error = ""
+                    self._emit(
+                        run,
+                        actor=self.team.leader.id,
+                        event_type="task_approved",
+                        message=f"Approved '{task.title}': {decision.feedback}",
+                        level="success",
+                        task_id=task.id,
+                        callback=callback,
+                    )
+                    return
+
+                task.status = TaskStatus.CHANGES_REQUESTED
+                feedback = decision.feedback or "Leader requested revisions."
+                self._emit(
+                    run,
+                    actor=self.team.leader.id,
+                    event_type="changes_requested",
+                    message=f"Revision requested for '{task.title}': {feedback}",
+                    level="warn",
+                    task_id=task.id,
+                    callback=callback,
+                )
+
+            task.status = TaskStatus.FAILED
+            if not task.error:
+                task.error = f"Max attempts ({task.max_attempts}) reached without Leader approval."
+            self._emit(
+                run,
+                actor=self.team.leader.id,
+                event_type="task_failed",
+                message=task.error,
+                level="error",
+                task_id=task.id,
+                callback=callback,
+            )
+        except Exception as exc:  # pragma: no cover - defensive guard
+            task.status = TaskStatus.FAILED
+            task.error = str(exc)
+            self._emit(
+                run,
+                actor="orchestrator",
+                event_type="task_error",
+                message=f"Task '{task.title}' crashed: {exc}",
+                level="error",
+                task_id=task.id,
+                callback=callback,
+            )
+        finally:
+            if wt_path is not None:
+                with self._git_merge_lock:
+                    wt_mgr.cleanup_worktree(wt_path, wt_branch)
+            released = self.guard.release_locks(task.id)
+            if released:
+                self._emit(
+                    run,
+                    actor="conflict_guard",
+                    event_type="lock_released",
+                    message=f"Released {released} lock(s) for '{task.id}'",
+                    task_id=task.id,
+                    callback=callback,
+                )
+
+    def execute_run(
+        self,
+        run: GoalRun,
+        verify_command: str = "",
+        clarify_if_unclear: bool = False,
+        callback: EventCallback | None = None,
+    ) -> GoalRun:
+        """Analyze project, plan (if needed), and execute all tasks respecting dependencies and locks."""
+        try:
+            if not run.tasks:
+                if not run.project_summary and not self.understand_or_clarify(
+                    run, clarify_if_unclear=clarify_if_unclear, callback=callback
+                ):
+                    return run
+                self.plan_only(
+                    run,
+                    verify_command=verify_command,
+                    clarify_if_unclear=False,
+                    callback=callback,
+                )
+            else:
+                resumed = [
+                    t
+                    for t in run.tasks
+                    if t.status in {TaskStatus.FAILED, TaskStatus.BLOCKED}
+                ]
+                if resumed:
+                    for t in resumed:
+                        t.status = TaskStatus.PENDING
+                        t.attempts = 0
+                        t.error = ""
+                        t.review = None
+                    self._emit(
+                        run,
+                        actor="orchestrator",
+                        event_type="run_resumed",
+                        message=f"Retrying {len(resumed)} unapproved task(s) while keeping approved tasks.",
+                        callback=callback,
+                    )
+
+            workspace = WorkspaceManager(run.workspace_dir, self.guard)
+            verifier = Verifier(run.workspace_dir)
+            leader = LeaderAgent(self.team)
+
+            run.status = GoalStatus.EXECUTING
+            self.store.save_run(run)
+
+            in_flight: dict[Future[None], AgentTask] = {}
+            with ThreadPoolExecutor(max_workers=self.max_parallel_staff) as pool:
+                while True:
+                    status_by_id = {t.id: t.status for t in run.tasks}
+                    pending = [t for t in run.tasks if t.status == TaskStatus.PENDING]
+
+                    # Mark tasks whose dependencies failed as BLOCKED
+                    newly_blocked = False
+                    for task in pending:
+                        if any(
+                            status_by_id.get(dep) in {TaskStatus.FAILED, TaskStatus.BLOCKED}
+                            for dep in task.depends_on
+                        ):
+                            task.status = TaskStatus.BLOCKED
+                            task.error = "Blocked because an upstream dependency failed."
+                            newly_blocked = True
+                            self._emit(
+                                run,
+                                actor="orchestrator",
+                                event_type="task_blocked",
+                                message=f"Task '{task.title}' blocked by failed dependency {task.depends_on}",
+                                level="error",
+                                task_id=task.id,
+                                callback=callback,
+                            )
+                    if newly_blocked:
+                        status_by_id = {t.id: t.status for t in run.tasks}
+
+                    # Schedule ready tasks whose dependencies are all APPROVED
+                    ready = [
+                        t
+                        for t in run.tasks
+                        if t.status == TaskStatus.PENDING
+                        and all(status_by_id.get(dep) == TaskStatus.APPROVED for dep in t.depends_on)
+                    ]
+                    for task in ready:
+                        if task in in_flight.values():
+                            continue
+                        fut = pool.submit(
+                            self._run_single_task,
+                            run,
+                            task,
+                            workspace,
+                            verifier,
+                            leader,
+                            callback,
+                        )
+                        in_flight[fut] = task
+
+                    if not in_flight:
+                        break
+
+                    done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        in_flight.pop(fut)
+                        fut.result()
+
+            # Final Goal Verification Gate
+            run.status = GoalStatus.VERIFYING
+            self.store.save_run(run)
+            final_cmd = verify_command or self.team.default_verify_command
+            final_check_ok = True
+            if final_cmd:
+                check = verifier.run(final_cmd)
+                final_check_ok = check.passed
+                self._emit(
+                    run,
+                    actor="verifier",
+                    event_type="final_verify",
+                    message=f"Final check '{final_cmd}': {'PASSED' if check.passed else 'FAILED'}",
+                    level="success" if check.passed else "error",
+                    callback=callback,
+                )
+
+            all_approved = all(t.status == TaskStatus.APPROVED for t in run.tasks)
+            audit_ok = True
+            audit_note = ""
+            if all_approved and final_check_ok:
+                audit = leader.audit_goal(run.goal, run.tasks)
+                audit_ok = bool(audit.get("approved", True))
+                audit_note = str(audit.get("summary", ""))
+                self._emit(
+                    run,
+                    actor=self.team.leader.id,
+                    event_type="leader_final_audit",
+                    message=f"Leader final check across all staff: {audit_note}",
+                    level="success" if audit_ok else "error",
+                    callback=callback,
+                )
+
+            if all_approved and final_check_ok and audit_ok:
+                if run.auto_approve:
+                    run.status = GoalStatus.COMPLETED
+                    run.final_summary = (
+                        f"Goal completed (auto-approved after Leader checks): "
+                        f"{len(run.tasks)}/{len(run.tasks)} tasks approved by Leader."
+                        + (f" {audit_note}" if audit_note else "")
+                    )
+                    self._emit(
+                        run,
+                        actor=self.team.leader.id,
+                        event_type="goal_completed",
+                        message=run.final_summary,
+                        level="success",
+                        callback=callback,
+                    )
+                else:
+                    run.status = GoalStatus.AWAITING_APPROVAL
+                    run.final_summary = (
+                        f"Leader checked & approved all {len(run.tasks)}/{len(run.tasks)} tasks. "
+                        "Waiting for Boss final approval."
+                        + (f" {audit_note}" if audit_note else "")
+                    )
+                    self._emit(
+                        run,
+                        actor=self.team.leader.id,
+                        event_type="awaiting_boss_approval",
+                        message=run.final_summary,
+                        level="warn",
+                        callback=callback,
+                    )
+            else:
+                run.status = GoalStatus.FAILED
+                failed_ids = [t.id for t in run.tasks if t.status != TaskStatus.APPROVED]
+                run.final_summary = (
+                    f"Goal incomplete. Unapproved tasks: {failed_ids}."
+                    if failed_ids
+                    else f"Leader final audit rejected completion: {audit_note}"
+                )
+                self._emit(
+                    run,
+                    actor=self.team.leader.id,
+                    event_type="goal_failed",
+                    message=run.final_summary,
+                    level="error",
+                    callback=callback,
+                )
+            return self.store.save_run(run)
+        except Exception as exc:
+            run.status = GoalStatus.FAILED
+            run.final_summary = f"Orchestration error: {exc}"
+            self._emit(
+                run,
+                actor="orchestrator",
+                event_type="goal_error",
+                message=run.final_summary,
+                level="error",
+                callback=callback,
+            )
+            return self.store.save_run(run)

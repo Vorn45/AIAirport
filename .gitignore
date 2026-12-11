@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.agentctl_state/
+.pytest_cache/
+dist/
+*.egg-info/
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+demo_workspace/

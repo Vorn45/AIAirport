@@ -1,0 +1,134 @@
+"""Local CLI coding agent adapter (Claude Code, Codex, Gemini CLI, OpenCode, custom)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any
+
+from backend.providers.base import LLMProvider, ProviderError, extract_json_object
+
+
+KNOWN_CLIS = ("git", "agy", "claude", "codex", "gemini", "opencode")
+
+
+def resolve_cli_executable(name: str) -> str | None:
+    """Find a CLI executable on PATH or in standard local/npm bin folders on Windows."""
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.name == "nt":
+        candidate_dirs = [
+            Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin",
+            Path(os.environ.get("APPDATA", "")) / "npm",
+        ]
+        for base_dir in candidate_dirs:
+            for ext in (".cmd", ".exe", ".bat", ""):
+                candidate = base_dir / f"{name}{ext}"
+                if candidate.exists() and candidate.is_file():
+                    return str(candidate)
+    return None
+
+
+def detect_installed_clis() -> dict[str, dict[str, str | bool]]:
+    """Return availability and executable path for common coding CLIs."""
+    result: dict[str, dict[str, str | bool]] = {}
+    for name in KNOWN_CLIS:
+        path = resolve_cli_executable(name)
+        result[name] = {
+            "installed": path is not None,
+            "path": path or "",
+        }
+    return result
+
+
+class CLIProvider(LLMProvider):
+    """Runs a local CLI coding agent subprocess (claude, codex, gemini, or custom command)."""
+
+    def __init__(self, model: str = "claude", cli_command: str = "") -> None:
+        super().__init__(model=model)
+        self.cli_command = (cli_command or model or "claude").strip()
+
+    def _build_command(self, combined_prompt: str = "") -> tuple[list[str] | str, bool, bool]:
+        """Return (cmd, use_shell, send_stdin) tailored for known coding CLIs or custom commands."""
+        lower = self.cli_command.lower()
+        if lower in {"agy", "antigravity"}:
+            cmd = [
+                "agy",
+                "--output-format",
+                "text",
+                "--disable-slash-commands",
+                "--print-timeout",
+                "150s",
+            ]
+            if self.model.startswith("gemini-"):
+                cmd.extend(["--model", self.model])
+            # agy -p takes prompt directly as flag value (cap safely for Windows CreateProcess limits)
+            prompt_arg = combined_prompt[:24000] if len(combined_prompt) > 24000 else combined_prompt
+            cmd.append(f"-p={prompt_arg}")
+            return cmd, False, False
+        if lower in {"claude", "claude-code"}:
+            return ["claude", "-p", "--output-format", "text"], False, True
+        if lower == "codex":
+            return ["codex", "exec", "-"], False, True
+        if lower == "gemini":
+            return [
+                "gemini",
+                "-p",
+                "Read the instructions and context from stdin and return ONLY a valid JSON object.",
+                "--output-format",
+                "text",
+            ], False, True
+        if lower == "opencode":
+            return ["opencode", "run"], False, True
+        return self.cli_command, True, True
+
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        combined_prompt = (
+            f"{system_prompt}\n\n"
+            "IMPORTANT: Return ONLY a valid JSON object matching the schema.\n\n"
+            f"{user_prompt}"
+        )
+        cmd, use_shell, send_stdin = self._build_command(combined_prompt)
+        env = os.environ.copy()
+        if isinstance(cmd, list):
+            resolved_exe = resolve_cli_executable(cmd[0])
+            if resolved_exe is None:
+                raise ProviderError(
+                    f"CLI executable '{cmd[0]}' was not found on PATH. "
+                    "Install it first or switch the role provider to 'mock' / API."
+                )
+            cmd = [resolved_exe, *cmd[1:]]
+            exe_dir = str(Path(resolved_exe).resolve().parent)
+            env["PATH"] = exe_dir + os.pathsep + env.get("PATH", "")
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=combined_prompt if send_stdin else None,
+                env=env,
+                shell=use_shell,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ProviderError(f"CLI agent '{self.cli_command}' timed out after 180s.") from exc
+        except OSError as exc:
+            raise ProviderError(f"Failed to launch CLI agent '{self.cli_command}': {exc}") from exc
+
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise ProviderError(
+                f"CLI agent '{self.cli_command}' exited with {proc.returncode}: {err[:500]}"
+            )
+        return extract_json_object(proc.stdout)
