@@ -244,6 +244,21 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path, apply_to_team: applyToTeam }),
     }),
+  cloneRepo: (payload: {
+    repo_url: string;
+    target_parent_dir?: string;
+    folder_name?: string;
+    auto_learn?: boolean;
+  }) =>
+    request<{
+      cloned: boolean;
+      path: string;
+      repo_url: string;
+      learned: LearnProjectResult;
+    }>("/api/workspace/clone", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   browseFilesystem: (path: string) =>
     request<FilesystemBrowse>(`/api/filesystem/browse?path=${encodeURIComponent(path)}`),
   nativePickFolder: (initialDir: string) =>

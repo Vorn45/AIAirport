@@ -222,3 +222,41 @@ def test_api_leader_learn_workspace_and_assign_roles(tmp_path):
     assert "frontend_dev" in role_ids
     assert "qa_engineer" in role_ids
     assert client.get("/api/team").json()["staff"] == body["team"]["staff"]
+
+
+def test_api_clone_workspace_repo(tmp_path, monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    app = create_app(
+        state_dir=tmp_path / "state",
+        default_workspace=tmp_path / "base_ws",
+        env_file=tmp_path / ".env",
+    )
+    client = TestClient(app)
+
+    bad = client.post("/api/workspace/clone", json={"repo_url": "not-a-git-url"})
+    assert bad.status_code == 400
+
+    def _fake_clone(cmd, **kwargs):
+        dest = Path(cmd[-1])
+        (dest / "backend").mkdir(parents=True, exist_ok=True)
+        (dest / "backend" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend.api.app.subprocess.run", _fake_clone)
+    parent = tmp_path / "clones"
+    res = client.post(
+        "/api/workspace/clone",
+        json={
+            "repo_url": "https://github.com/Vorn45/AIAirport.git",
+            "target_parent_dir": str(parent),
+            "auto_learn": True,
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["cloned"] is True
+    assert Path(data["path"]).name == "AIAirport"
+    assert data["learned"]["applied"] is True
+    assert any(r["id"] == "backend_dev" for r in data["learned"]["suggested_staff"])

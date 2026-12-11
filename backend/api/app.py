@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hmac
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -89,6 +90,13 @@ class CliLoginRequest(BaseModel):
 class LearnWorkspaceRequest(BaseModel):
     path: str = ""
     apply_to_team: bool = False
+
+
+class CloneRepoRequest(BaseModel):
+    repo_url: str
+    target_parent_dir: str = ""
+    folder_name: str = ""
+    auto_learn: bool = True
 
 
 def _write_env_file(env_path: Path) -> None:
@@ -304,6 +312,20 @@ def create_app(
         target = path.strip() or str(resolved_ws)
         return inspect_project_workspace(target, _get_team())
 
+    def _learn_and_apply(target_path: Path, apply_to_team: bool) -> dict[str, object]:
+        team = _get_team()
+        ws = WorkspaceManager(target_path, guard)
+        learned = LeaderAgent(team).learn_and_design_roles(ws)
+        if apply_to_team:
+            team.staff = learned["suggested_staff"]
+            team.default_verify_command = str(learned.get("suggested_verify_command") or "")
+            store.save_team_config(team)
+        return {
+            **learned,
+            "applied": apply_to_team,
+            "team": team,
+        }
+
     @app.post("/api/workspace/learn-roles")
     def learn_workspace_roles(req: LearnWorkspaceRequest) -> dict[str, object]:
         """Have Tech Lead read the selected project and design conflict-free Staff roles for it."""
@@ -311,21 +333,58 @@ def create_app(
         target_path = Path(target_str).resolve()
         if not target_path.exists() or not target_path.is_dir():
             raise HTTPException(status_code=404, detail=f"Project folder not found: {target_path}")
-        team = _get_team()
-        ws = WorkspaceManager(target_path, guard)
         try:
-            learned = LeaderAgent(team).learn_and_design_roles(ws)
+            return _learn_and_apply(target_path, req.apply_to_team)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Leader failed to learn project: {exc}") from exc
 
-        if req.apply_to_team:
-            team.staff = learned["suggested_staff"]
-            team.default_verify_command = str(learned.get("suggested_verify_command") or "")
-            store.save_team_config(team)
+    @app.post("/api/workspace/clone")
+    def clone_workspace_repo(req: CloneRepoRequest) -> dict[str, object]:
+        """Clone a Git repository URL into a local folder and have Tech Lead learn & assign roles."""
+        url = req.repo_url.strip()
+        if not re.match(r"^(https?://|ssh://|git@)[^\s]+$", url):
+            raise HTTPException(
+                status_code=400,
+                detail="Enter a valid Git repository URL (https://..., http://..., ssh://..., or git@...).",
+            )
+        raw_name = req.folder_name.strip() or url.rstrip("/").split("/")[-1].split(":")[-1]
+        if raw_name.endswith(".git"):
+            raw_name = raw_name[:-4]
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "-", raw_name).strip(".-")
+        if not safe_name:
+            raise HTTPException(status_code=400, detail="Could not determine a valid folder name from repository URL.")
+
+        parent = Path(req.target_parent_dir.strip()).resolve() if req.target_parent_dir.strip() else resolved_ws.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        dest = (parent / safe_name).resolve()
+        if dest.exists() and any(dest.iterdir()):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Target folder '{dest}' already exists and is not empty. Choose a different Folder Name or Save Directory.",
+            )
+
+        try:
+            proc = subprocess.run(
+                ["git", "clone", url, str(dest)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to launch git clone: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(status_code=504, detail="git clone timed out after 180s.") from exc
+
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "git clone failed").strip()
+            raise HTTPException(status_code=400, detail=f"git clone failed: {err[:500]}")
+
+        learned = _learn_and_apply(dest, req.auto_learn)
         return {
-            **learned,
-            "applied": req.apply_to_team,
-            "team": team,
+            "cloned": True,
+            "path": str(dest),
+            "repo_url": url,
+            "learned": learned,
         }
 
     @app.get("/api/filesystem/browse")

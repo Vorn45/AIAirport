@@ -256,6 +256,8 @@ export default function App() {
   const [learnedProject, setLearnedProject] = useState<LearnProjectResult | null>(null);
   const [autoAssignOnSelect, setAutoAssignOnSelect] = useState(true);
   const [learningMsg, setLearningMsg] = useState("");
+  const [cloneRepoUrl, setCloneRepoUrl] = useState("");
+  const [cloneParentDir, setCloneParentDir] = useState("");
   const [browserOpen, setBrowserOpen] = useState(false);
   const [browseData, setBrowseData] = useState<FilesystemBrowse | null>(null);
   const [skillCatalog, setSkillCatalog] = useState<Record<string, { name: string; description: string }>>({});
@@ -515,6 +517,42 @@ export default function App() {
         setLearningMsg(`Tech Lead analyzed project and prepared ${res.suggested_staff.length} suggested roles.`);
       }
       const insp = await api.inspectWorkspace(target);
+      setInspection(insp);
+    } catch (err) {
+      setLearningMsg("");
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCloneRepo() {
+    const url = cloneRepoUrl.trim();
+    if (!url) return;
+    setBusy(true);
+    setError("");
+    setLearningMsg(`Cloning ${url} and having Tech Lead learn the project...`);
+    try {
+      const res = await api.cloneRepo({
+        repo_url: url,
+        target_parent_dir: cloneParentDir.trim() || undefined,
+        auto_learn: autoAssignOnSelect,
+      });
+      setScanPath(res.path);
+      setWorkspaceDir(res.path);
+      setLearnedProject(res.learned);
+      setCloneRepoUrl("");
+      if (res.learned.applied) {
+        setTeam(res.learned.team);
+        setVerifyCmd(res.learned.suggested_verify_command || "");
+        setLearningMsg(
+          `Cloned into ${res.path}. Tech Lead learned (${res.learned.stack.join(", ") || "Multi-file"}) and assigned ${res.learned.suggested_staff.length} Staff roles.`
+        );
+        void api.getPerformance().then(setPerformance);
+      } else {
+        setLearningMsg(`Cloned repository into ${res.path}.`);
+      }
+      const insp = await api.inspectWorkspace(res.path);
       setInspection(insp);
     } catch (err) {
       setLearningMsg("");
@@ -1250,6 +1288,34 @@ export default function App() {
 
           {view === "project" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <div className="card">
+                <h2 style={{ marginTop: 0, fontSize: "1.1rem" }}>
+                  Clone Git Repository &amp; Auto-Learn
+                </h2>
+                <p style={{ color: "var(--muted)", fontSize: "0.84rem", marginTop: 4 }}>
+                  Paste any GitHub / GitLab URL to clone it locally and let Tech Lead inspect its codebase &amp; assign Staff roles right away.
+                </p>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 240px auto", gap: 8 }}>
+                  <input
+                    value={cloneRepoUrl}
+                    onChange={(e) => setCloneRepoUrl(e.target.value)}
+                    placeholder="https://github.com/owner/repo.git"
+                  />
+                  <input
+                    value={cloneParentDir}
+                    onChange={(e) => setCloneParentDir(e.target.value)}
+                    placeholder="Parent folder (optional, e.g. D:\Year4)"
+                  />
+                  <button
+                    className="primary"
+                    disabled={busy || !cloneRepoUrl.trim()}
+                    onClick={() => void handleCloneRepo()}
+                  >
+                    Clone &amp; Learn
+                  </button>
+                </div>
+              </div>
+
               <div className="card">
                 <h2 style={{ marginTop: 0, fontSize: "1.1rem" }}>
                   Attach Your Project &amp; Inspect Role Access
@@ -2144,6 +2210,14 @@ export default function App() {
                 onClick={() => void openFolderBrowser("")}
               >
                 Browse
+              </button>
+              <button
+                className="secondary"
+                type="button"
+                title="Clone a GitHub/Git URL onto your computer"
+                onClick={() => setView("project")}
+              >
+                Clone Git
               </button>
               <button
                 className="secondary"
