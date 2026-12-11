@@ -208,7 +208,7 @@ function deriveLeaderState(
   if (run.status === "failed") {
     return {
       mood: "error",
-      bubble: latest?.message || run.final_summary || "Some tasks need fixes.",
+      bubble: run.final_summary || latest?.message || "Some tasks need fixes.",
     };
   }
   if (run.status === "needs_clarification") {
@@ -305,6 +305,14 @@ function deriveStaffState(
     return {
       mood: "error",
       bubble: activeTask.error || activeTask.review?.feedback || `Fixing '${activeTask.title}'`,
+      activeTask,
+      roleLocks,
+    };
+  }
+  if (activeTask.status === "pending" && activeTask.review && !activeTask.review.approved) {
+    return {
+      mood: "working",
+      bubble: `Fixing per Leader feedback: ${activeTask.review.feedback}`,
       activeTask,
       roleLocks,
     };

@@ -25,6 +25,7 @@ from backend.models import (
     EventLog,
     GoalRun,
     GoalStatus,
+    ReviewDecision,
     TaskStatus,
     TeamConfig,
 )
@@ -213,7 +214,7 @@ class Orchestrator:
             return
 
         staff_agent = StaffAgent(role)
-        feedback = ""
+        feedback = task.review.feedback if task.review and not task.review.approved else ""
         wt_mgr = GitWorktreeManager(workspace.root)
         use_wt = self.team.use_git_worktrees and wt_mgr.is_ready_repo()
         wt_path: Path | None = None
@@ -419,6 +420,70 @@ class Orchestrator:
                     callback=callback,
                 )
 
+    def _execute_pending_tasks(
+        self,
+        run: GoalRun,
+        workspace: WorkspaceManager,
+        verifier: Verifier,
+        leader: LeaderAgent,
+        callback: EventCallback | None = None,
+    ) -> None:
+        """Run all pending tasks concurrently respecting dependencies and exclusive file locks."""
+        in_flight: dict[Future[None], AgentTask] = {}
+        with ThreadPoolExecutor(max_workers=self.max_parallel_staff) as pool:
+            while True:
+                status_by_id = {t.id: t.status for t in run.tasks}
+                pending = [t for t in run.tasks if t.status == TaskStatus.PENDING]
+
+                newly_blocked = False
+                for task in pending:
+                    if any(
+                        status_by_id.get(dep) in {TaskStatus.FAILED, TaskStatus.BLOCKED}
+                        for dep in task.depends_on
+                    ):
+                        task.status = TaskStatus.BLOCKED
+                        task.error = "Blocked because an upstream dependency failed."
+                        newly_blocked = True
+                        self._emit(
+                            run,
+                            actor="orchestrator",
+                            event_type="task_blocked",
+                            message=f"Task '{task.title}' blocked by failed dependency {task.depends_on}",
+                            level="error",
+                            task_id=task.id,
+                            callback=callback,
+                        )
+                if newly_blocked:
+                    status_by_id = {t.id: t.status for t in run.tasks}
+
+                ready = [
+                    t
+                    for t in run.tasks
+                    if t.status == TaskStatus.PENDING
+                    and all(status_by_id.get(dep) == TaskStatus.APPROVED for dep in t.depends_on)
+                ]
+                for task in ready:
+                    if task in in_flight.values():
+                        continue
+                    fut = pool.submit(
+                        self._run_single_task,
+                        run,
+                        task,
+                        workspace,
+                        verifier,
+                        leader,
+                        callback,
+                    )
+                    in_flight[fut] = task
+
+                if not in_flight:
+                    break
+
+                done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    in_flight.pop(fut)
+                    fut.result()
+
     def execute_run(
         self,
         run: GoalRun,
@@ -426,7 +491,7 @@ class Orchestrator:
         clarify_if_unclear: bool = False,
         callback: EventCallback | None = None,
     ) -> GoalRun:
-        """Analyze project, plan (if needed), and execute all tasks respecting dependencies and locks."""
+        """Analyze project, plan (if needed), execute tasks, and loop corrections until verified."""
         try:
             if not run.tasks:
                 if not run.project_summary and not self.understand_or_clarify(
@@ -463,100 +528,56 @@ class Orchestrator:
             verifier = Verifier(run.workspace_dir)
             leader = LeaderAgent(self.team)
 
-            run.status = GoalStatus.EXECUTING
-            self.store.save_run(run)
-
-            in_flight: dict[Future[None], AgentTask] = {}
-            with ThreadPoolExecutor(max_workers=self.max_parallel_staff) as pool:
-                while True:
-                    status_by_id = {t.id: t.status for t in run.tasks}
-                    pending = [t for t in run.tasks if t.status == TaskStatus.PENDING]
-
-                    # Mark tasks whose dependencies failed as BLOCKED
-                    newly_blocked = False
-                    for task in pending:
-                        if any(
-                            status_by_id.get(dep) in {TaskStatus.FAILED, TaskStatus.BLOCKED}
-                            for dep in task.depends_on
-                        ):
-                            task.status = TaskStatus.BLOCKED
-                            task.error = "Blocked because an upstream dependency failed."
-                            newly_blocked = True
-                            self._emit(
-                                run,
-                                actor="orchestrator",
-                                event_type="task_blocked",
-                                message=f"Task '{task.title}' blocked by failed dependency {task.depends_on}",
-                                level="error",
-                                task_id=task.id,
-                                callback=callback,
-                            )
-                    if newly_blocked:
-                        status_by_id = {t.id: t.status for t in run.tasks}
-
-                    # Schedule ready tasks whose dependencies are all APPROVED
-                    ready = [
-                        t
-                        for t in run.tasks
-                        if t.status == TaskStatus.PENDING
-                        and all(status_by_id.get(dep) == TaskStatus.APPROVED for dep in t.depends_on)
-                    ]
-                    for task in ready:
-                        if task in in_flight.values():
-                            continue
-                        fut = pool.submit(
-                            self._run_single_task,
-                            run,
-                            task,
-                            workspace,
-                            verifier,
-                            leader,
-                            callback,
-                        )
-                        in_flight[fut] = task
-
-                    if not in_flight:
-                        break
-
-                    done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        in_flight.pop(fut)
-                        fut.result()
-
-            # Final Goal Verification Gate
-            run.status = GoalStatus.VERIFYING
-            self.store.save_run(run)
             final_cmd = verify_command or self.team.default_verify_command
+            max_global_rounds = max(1, self.team.max_review_rounds + 1)
+            all_approved = False
             final_check_ok = True
             final_check_error = ""
-            if final_cmd:
-                check = verifier.run(final_cmd)
-                final_check_ok = check.passed
-                if not check.passed:
-                    err_snippet = (check.stderr or check.stdout).strip()[:300]
-                    final_check_error = (
-                        f"Final verify command '{final_cmd}' failed (exit {check.exit_code})"
-                        + (f": {err_snippet}" if err_snippet else ".")
-                    )
-                self._emit(
-                    run,
-                    actor="verifier",
-                    event_type="final_verify",
-                    message=(
-                        f"Final check '{final_cmd}': PASSED"
-                        if check.passed
-                        else final_check_error
-                    ),
-                    level="success" if check.passed else "error",
-                    callback=callback,
-                )
-
-            all_approved = all(t.status == TaskStatus.APPROVED for t in run.tasks)
             audit_ok = True
             audit_note = ""
-            if all_approved and final_check_ok:
-                audit = leader.audit_goal(run.goal, run.tasks)
-                audit_ok = bool(audit.get("approved", True))
+
+            for global_round in range(1, max_global_rounds + 1):
+                run.status = GoalStatus.EXECUTING
+                self.store.save_run(run)
+                self._execute_pending_tasks(run, workspace, verifier, leader, callback)
+
+                all_approved = all(t.status == TaskStatus.APPROVED for t in run.tasks)
+                if not all_approved:
+                    break
+
+                # Final Goal Verification & Leader Cross-Staff Audit Gate
+                run.status = GoalStatus.VERIFYING
+                self.store.save_run(run)
+                final_check_ok = True
+                final_check_error = ""
+                if final_cmd:
+                    check = verifier.run(final_cmd)
+                    final_check_ok = check.passed
+                    if not check.passed:
+                        err_snippet = (check.stderr or check.stdout).strip()[:300]
+                        final_check_error = (
+                            f"Final verify command '{final_cmd}' failed (exit {check.exit_code})"
+                            + (f": {err_snippet}" if err_snippet else ".")
+                        )
+                    self._emit(
+                        run,
+                        actor="verifier",
+                        event_type="final_verify",
+                        message=(
+                            f"Final check '{final_cmd}': PASSED"
+                            if check.passed
+                            else final_check_error
+                        ),
+                        level="success" if check.passed else "error",
+                        callback=callback,
+                    )
+
+                audit = leader.audit_goal(
+                    run.goal,
+                    run.tasks,
+                    final_check_error=final_check_error,
+                )
+                audit_ok = bool(audit.get("approved", True)) and final_check_ok
                 audit_note = str(audit.get("summary", ""))
                 self._emit(
                     run,
@@ -566,6 +587,38 @@ class Orchestrator:
                     level="success" if audit_ok else "error",
                     callback=callback,
                 )
+
+                if audit_ok and final_check_ok:
+                    break
+
+                # Loop back to Staff to correct whatever is still failing or incomplete
+                if global_round < max_global_rounds and run.tasks:
+                    fix_id = str(audit.get("fix_task_id") or "")
+                    target_task = next(
+                        (t for t in run.tasks if t.id == fix_id),
+                        run.tasks[-1],
+                    )
+                    fix_msg = (
+                        str(audit.get("fix_instructions") or "").strip()
+                        or final_check_error
+                        or audit_note
+                        or "Please fix remaining integration/test issues."
+                    )
+                    target_task.review = ReviewDecision(approved=False, feedback=fix_msg)
+                    target_task.status = TaskStatus.PENDING
+                    target_task.max_attempts = max(target_task.max_attempts, target_task.attempts + 1)
+                    self._emit(
+                        run,
+                        actor=self.team.leader.id,
+                        event_type="leader_fix_loop",
+                        message=(
+                            f"Leader sent '{target_task.title}' back to {target_task.assigned_role_id} "
+                            f"to fix (Round {global_round}/{max_global_rounds - 1}): {fix_msg}"
+                        ),
+                        level="warn",
+                        task_id=target_task.id,
+                        callback=callback,
+                    )
 
             if all_approved and final_check_ok and audit_ok:
                 if run.auto_approve:

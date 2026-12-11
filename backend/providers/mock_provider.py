@@ -214,10 +214,21 @@ class MockProvider(LLMProvider):
 
     def _mock_final_audit(self, ctx: dict[str, Any]) -> dict[str, Any]:
         tasks = ctx.get("tasks", [])
+        final_err = str(ctx.get("final_check_error", "")).strip()
+        if final_err:
+            target_id = str(tasks[-1].get("id", "")) if tasks else ""
+            return {
+                "approved": False,
+                "summary": f"Final verification needs correction: {final_err}",
+                "fix_task_id": target_id,
+                "fix_instructions": f"Fix the codebase so the final verification check succeeds: {final_err}",
+            }
         roles = sorted({str(t.get("assigned_role_id", "")) for t in tasks if t.get("assigned_role_id")})
         return {
             "approved": True,
             "summary": f"Leader checked all {len(tasks)} staff task(s) across roles {roles} and confirmed full-goal integration.",
+            "fix_task_id": "",
+            "fix_instructions": "",
         }
 
     def _mock_learn_roles(self, ctx: dict[str, Any]) -> dict[str, Any]:

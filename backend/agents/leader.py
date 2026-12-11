@@ -87,12 +87,15 @@ Return JSON matching this exact schema:
 }"""
 
 LEADER_FINAL_AUDIT_SYSTEM = """You are the Leader (Tech Lead) performing the FINAL end-to-end check across ALL Staff deliverables before approving the entire GoalRun.
-Verify that all Staff tasks work together consistently and satisfy the original human goal with no missing integration pieces.
+Verify that all Staff tasks work together consistently, pass final verification, and satisfy the original human goal with no missing integration pieces.
+If ANYTHING is still wrong or incomplete, set `approved: false`, pick the `fix_task_id` of the Staff task that should correct it, and write clear `fix_instructions` for that Staff member so they can fix it in a loop until correct.
 
 Return JSON matching this exact schema:
 {
   "approved": true,
-  "summary": "concise final audit summary across all staff deliverables"
+  "summary": "concise final audit summary across all staff deliverables",
+  "fix_task_id": "",
+  "fix_instructions": ""
 }"""
 
 LEADER_LEARN_ROLES_SYSTEM = """You are the Leader (Tech Lead) inspecting a newly selected project workspace so you can learn its codebase and design the exact Staff roles needed to work on it without conflicts.
@@ -371,7 +374,12 @@ class LeaderAgent:
             feedback=str(raw.get("feedback", "")),
         )
 
-    def audit_goal(self, goal: str, tasks: list[AgentTask]) -> dict[str, Any]:
+    def audit_goal(
+        self,
+        goal: str,
+        tasks: list[AgentTask],
+        final_check_error: str = "",
+    ) -> dict[str, Any]:
         """Run a final Leader audit checking all Staff deliverables together against the goal."""
         summary_rows = [
             {
@@ -387,18 +395,23 @@ class LeaderAgent:
         ]
         prompt = (
             f"ORIGINAL GOAL:\n{goal}\n\n"
-            f"ALL STAFF DELIVERABLES ({len(tasks)} tasks):\n"
-            f"{json.dumps(summary_rows, indent=2)}\n"
+            + (f"FINAL VERIFICATION FAILURE:\n{final_check_error}\n\n" if final_check_error else "")
+            + f"ALL STAFF DELIVERABLES ({len(tasks)} tasks):\n"
+            + f"{json.dumps(summary_rows, indent=2)}\n"
         )
         ctx: dict[str, Any] = {
             "phase": "leader_final_audit",
             "goal": goal,
             "tasks": summary_rows,
+            "final_check_error": final_check_error,
         }
         raw = self.provider.complete_json(LEADER_FINAL_AUDIT_SYSTEM, prompt, context=ctx)
+        approved = bool(raw.get("approved", True)) and not bool(final_check_error)
         return {
-            "approved": bool(raw.get("approved", True)),
-            "summary": str(raw.get("summary", "Leader completed cross-staff audit.")),
+            "approved": approved,
+            "summary": str(raw.get("summary") or final_check_error or "Leader completed cross-staff audit."),
+            "fix_task_id": str(raw.get("fix_task_id") or ""),
+            "fix_instructions": str(raw.get("fix_instructions") or final_check_error or ""),
         }
 
     def learn_and_design_roles(self, workspace: WorkspaceManager) -> dict[str, Any]:

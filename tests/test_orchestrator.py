@@ -268,3 +268,37 @@ def test_auto_approve_false_waits_for_boss_after_leader_check(tmp_path):
     assert finished.status == GoalStatus.AWAITING_APPROVAL
     assert all(t.status == TaskStatus.APPROVED for t in finished.tasks)
     assert all(t.review is not None and t.review.approved for t in finished.tasks)
+
+
+def test_leader_final_audit_loops_staff_until_approved(tmp_path, monkeypatch):
+    from backend.agents.leader import LeaderAgent
+
+    ws_dir = tmp_path / "ws_loop"
+    state_dir = tmp_path / "state_loop"
+    team = default_team_config()
+    team.max_review_rounds = 2
+    store = StateStore(state_dir)
+    orch = Orchestrator(team=team, store=store)
+
+    run = orch.create_run(goal="Build module and fix integration", workspace_dir=ws_dir)
+    audit_calls = {"count": 0}
+    orig_audit = LeaderAgent.audit_goal
+
+    def _flaky_audit(self, goal, tasks, final_check_error=""):
+        audit_calls["count"] += 1
+        if audit_calls["count"] == 1:
+            return {
+                "approved": False,
+                "summary": "Missing integration glue in backend.",
+                "fix_task_id": tasks[0].id,
+                "fix_instructions": "Update module so integration passes.",
+            }
+        return orig_audit(self, goal, tasks, final_check_error=final_check_error)
+
+    monkeypatch.setattr(LeaderAgent, "audit_goal", _flaky_audit)
+    finished = orch.execute_run(run)
+
+    assert audit_calls["count"] == 2
+    assert finished.status == GoalStatus.COMPLETED
+    assert any(e.event_type == "leader_fix_loop" for e in finished.events)
+    assert finished.tasks[0].attempts >= 2
