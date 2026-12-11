@@ -121,10 +121,11 @@ class VerificationCheck(BaseModel):
 
 
 class ReviewDecision(BaseModel):
-    """Leader's check decision on a submitted Staff task."""
+    """Leader's check decision, comment, and next-step recommendation on a Staff task."""
 
     approved: bool
     feedback: str = ""
+    next_steps: list[str] = Field(default_factory=list)
     checked_at: datetime = Field(default_factory=utc_now)
 
 
@@ -150,6 +151,7 @@ class AgentTask(BaseModel):
     command_logs: list[VerificationCheck] = Field(default_factory=list)
     verification: VerificationCheck | None = None
     review: ReviewDecision | None = None
+    review_history: list[ReviewDecision] = Field(default_factory=list)
     error: str = ""
 
 

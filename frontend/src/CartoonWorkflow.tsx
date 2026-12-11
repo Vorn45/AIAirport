@@ -278,9 +278,15 @@ function deriveStaffState(
 
   const latest = getLatestActorEvent(run.events, role.id);
   if (activeTask.status === "in_progress") {
+    const nextHint =
+      activeTask.review && !activeTask.review.approved
+        ? activeTask.review.next_steps?.[0] || activeTask.review.feedback
+        : "";
     return {
       mood: "working",
-      bubble: latest?.message || `Working on: ${activeTask.title}`,
+      bubble: nextHint
+        ? `Fixing Leader point: ${nextHint}`
+        : latest?.message || `Working on: ${activeTask.title}`,
       activeTask,
       roleLocks,
     };
@@ -302,9 +308,13 @@ function deriveStaffState(
     };
   }
   if (["failed", "blocked", "changes_requested"].includes(activeTask.status)) {
+    const nextPoint = activeTask.review?.next_steps?.[0];
     return {
       mood: "error",
-      bubble: activeTask.error || activeTask.review?.feedback || `Fixing '${activeTask.title}'`,
+      bubble:
+        nextPoint
+          ? `Leader -> Next: ${nextPoint}`
+          : activeTask.error || activeTask.review?.feedback || `Fixing '${activeTask.title}'`,
       activeTask,
       roleLocks,
     };
@@ -312,7 +322,7 @@ function deriveStaffState(
   if (activeTask.status === "pending" && activeTask.review && !activeTask.review.approved) {
     return {
       mood: "working",
-      bubble: `Fixing per Leader feedback: ${activeTask.review.feedback}`,
+      bubble: `Fixing per Leader point: ${activeTask.review.next_steps?.[0] || activeTask.review.feedback}`,
       activeTask,
       roleLocks,
     };

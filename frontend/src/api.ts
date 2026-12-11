@@ -49,6 +49,7 @@ export interface VerificationCheck {
 export interface ReviewDecision {
   approved: boolean;
   feedback: string;
+  next_steps?: string[];
   checked_at: string;
 }
 
@@ -72,6 +73,7 @@ export interface AgentTask {
   command_logs: VerificationCheck[];
   verification: VerificationCheck | null;
   review: ReviewDecision | null;
+  review_history?: ReviewDecision[];
   error: string;
 }
 

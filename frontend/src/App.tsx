@@ -1192,6 +1192,22 @@ export default function App() {
                             branch: {t.worktree_branch}
                           </div>
                         )}
+                        {t.review && !t.review.approved && (
+                          <div
+                            style={{
+                              marginTop: 6,
+                              padding: "4px 6px",
+                              borderRadius: 6,
+                              background: "rgba(234, 179, 8, 0.12)",
+                              border: "1px solid rgba(234, 179, 8, 0.35)",
+                              color: "#fde68a",
+                              fontSize: "0.74rem",
+                            }}
+                          >
+                            <strong>Leader &rarr; {t.assigned_role_id}:</strong>{" "}
+                            {t.review.next_steps?.[0] || t.review.feedback}
+                          </div>
+                        )}
                       </button>
                     ))}
                   </div>
@@ -2302,7 +2318,7 @@ export default function App() {
                     )}
 
                     <div className="card">
-                      <div className="section-label">Leader Check</div>
+                      <div className="section-label">Leader Check &amp; Recommendation</div>
                       {selectedTask.review ? (
                         <>
                           <span
@@ -2312,9 +2328,34 @@ export default function App() {
                           >
                             {selectedTask.review.approved ? "APPROVED" : "REVISION REQUESTED"}
                           </span>
-                          <p style={{ fontSize: "0.84rem", marginBottom: 0 }}>
+                          <p style={{ fontSize: "0.84rem", marginBottom: 6 }}>
                             {selectedTask.review.feedback}
                           </p>
+                          {selectedTask.review.next_steps && selectedTask.review.next_steps.length > 0 && (
+                            <div style={{ marginTop: 6, padding: 8, borderRadius: 6, background: "rgba(15, 23, 42, 0.55)", border: "1px solid var(--border)" }}>
+                              <div className="section-label" style={{ marginBottom: 4 }}>
+                                Next Steps Pointing to {selectedTask.assigned_role_id}
+                              </div>
+                              <ol style={{ margin: 0, paddingLeft: 18, fontSize: "0.8rem", color: "#fde68a" }}>
+                                {selectedTask.review.next_steps.map((step, i) => (
+                                  <li key={i}>{step}</li>
+                                ))}
+                              </ol>
+                            </div>
+                          )}
+                          {selectedTask.review_history && selectedTask.review_history.length > 1 && (
+                            <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+                              <div className="section-label" style={{ marginBottom: 4 }}>
+                                Review Comment History ({selectedTask.review_history.length} rounds)
+                              </div>
+                              {selectedTask.review_history.map((rev, idx) => (
+                                <div key={idx} className="mono" style={{ fontSize: "0.74rem", color: "var(--muted)", marginTop: 4 }}>
+                                  #{idx + 1} [{rev.approved ? "APPROVED" : "FIX"}]: {rev.feedback}
+                                  {rev.next_steps && rev.next_steps.length > 0 ? ` -> Next: ${rev.next_steps.join("; ")}` : ""}
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </>
                       ) : (
                         <p style={{ color: "var(--muted)", fontSize: "0.84rem", margin: 0 }}>

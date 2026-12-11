@@ -114,7 +114,10 @@ class StaffAgent:
             f"{attached_block}"
         )
         if previous_feedback:
-            base_prompt += f"\nLEADER REVISION FEEDBACK (fix these issues):\n{previous_feedback}\n"
+            base_prompt += (
+                f"\nLEADER COMMENT & NEXT ACTION POINTS FOR {self.role.id} "
+                f"(you MUST address every point below):\n{previous_feedback}\n"
+            )
 
         ctx: dict[str, Any] = {
             "phase": "staff_execute",

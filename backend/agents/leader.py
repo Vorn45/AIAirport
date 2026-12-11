@@ -74,16 +74,21 @@ Otherwise return the task plan JSON matching this exact schema:
   ]
 }"""
 
-LEADER_REVIEW_SYSTEM = """You are the Leader (Tech Lead) reviewing a Staff agent's completed task.
+LEADER_REVIEW_SYSTEM = """You are the Leader (Tech Lead) checking a Staff agent's completed task.
 Check whether:
 1. The changed files satisfy the task description and acceptance criteria.
 2. The automated verification command passed (if one ran).
-3. There are no obvious defects or missing pieces.
+3. There are no defects, edge-case bugs, or missing pieces.
+
+CRITICAL: If the Staff work is NOT yet correct (or verification failed), set `approved: false`, explain clearly what is wrong in `feedback`, AND provide concrete `next_steps` pointing directly to that Staff role on what to fix next.
 
 Return JSON matching this exact schema:
 {
   "approved": true,
-  "feedback": "concise approval note or specific revision instructions if not approved"
+  "feedback": "clear review comment explaining what passed or exactly what is not yet correct",
+  "next_steps": [
+    "Specific step 1 telling the Staff member what to do next"
+  ]
 }"""
 
 LEADER_FINAL_AUDIT_SYSTEM = """You are the Leader (Tech Lead) performing the FINAL end-to-end check across ALL Staff deliverables before approving the entire GoalRun.
@@ -332,16 +337,14 @@ class LeaderAgent:
         raise ValueError(f"Leader failed to produce a valid conflict-free plan: {last_error}")
 
     def review_task(self, task: AgentTask, workspace: WorkspaceManager) -> ReviewDecision:
-        """Review a Staff agent's deliverables and verification results."""
-        # Hard gate: if automated verification failed, reject immediately with command output
-        if task.verification and not task.verification.passed:
-            err_detail = task.verification.stderr or task.verification.stdout
-            return ReviewDecision(
-                approved=False,
-                feedback=(
-                    f"Automated check '{task.verification.command}' failed "
-                    f"(exit {task.verification.exit_code}): {err_detail[:600]}"
-                ),
+        """Review a Staff agent's deliverables, recommend fixes, and point Staff to next steps."""
+        verify_failed = bool(task.verification and not task.verification.passed)
+        verify_err = ""
+        if verify_failed and task.verification:
+            err_detail = (task.verification.stderr or task.verification.stdout).strip()
+            verify_err = (
+                f"Automated check '{task.verification.command}' FAILED "
+                f"(exit {task.verification.exit_code}): {err_detail[:600]}"
             )
 
         previews: dict[str, str] = {}
@@ -354,13 +357,15 @@ class LeaderAgent:
 
         prompt = (
             f"TASK: {task.title} ({task.id})\n"
-            f"ASSIGNED ROLE: {task.assigned_role_id}\n"
+            f"ASSIGNED STAFF ROLE: {task.assigned_role_id}\n"
+            f"ATTEMPT: {task.attempts}/{task.max_attempts}\n"
             f"DESCRIPTION: {task.description}\n"
             f"ACCEPTANCE CRITERIA: {json.dumps(task.acceptance_criteria)}\n"
             f"STAFF NOTES: {task.staff_notes}\n"
             f"FILES CHANGED: {json.dumps([c.model_dump() for c in task.files_changed], indent=2)}\n"
             f"VERIFICATION: {task.verification.model_dump_json(indent=2) if task.verification else 'None'}\n"
-            f"FILE PREVIEWS:\n{json.dumps(previews, indent=2)}\n"
+            + (f"VERIFICATION FAILURE ALERT: {verify_err}\n" if verify_err else "")
+            + f"FILE PREVIEWS:\n{json.dumps(previews, indent=2)}\n"
         )
         ctx: dict[str, Any] = {
             "phase": "leader_review",
@@ -368,10 +373,38 @@ class LeaderAgent:
             "verification": task.verification.model_dump(mode="json") if task.verification else None,
             "files_changed": [c.model_dump(mode="json") for c in task.files_changed],
         }
-        raw = self.provider.complete_json(LEADER_REVIEW_SYSTEM, prompt, context=ctx)
+        try:
+            raw = self.provider.complete_json(LEADER_REVIEW_SYSTEM, prompt, context=ctx)
+        except Exception as exc:
+            if verify_failed:
+                return ReviewDecision(
+                    approved=False,
+                    feedback=verify_err,
+                    next_steps=[
+                        f"Inspect the failure in '{task.verification.command}'",
+                        f"Update files in {task.owned_paths} and re-verify before submitting",
+                    ],
+                )
+            raise exc
+
+        raw_steps = raw.get("next_steps", [])
+        next_steps = (
+            [str(s).strip() for s in raw_steps if str(s).strip()]
+            if isinstance(raw_steps, list)
+            else []
+        )
+        approved = bool(raw.get("approved", False)) and not verify_failed
+        feedback = str(raw.get("feedback", "")).strip()
+        if verify_failed and verify_err not in feedback:
+            feedback = f"{verify_err} — {feedback}".strip(" —")
+        if not approved and not next_steps:
+            next_steps = [
+                f"Review Leader comment for '{task.title}' and fix issues inside {task.owned_paths}.",
+            ]
         return ReviewDecision(
-            approved=bool(raw.get("approved", False)),
-            feedback=str(raw.get("feedback", "")),
+            approved=approved,
+            feedback=feedback,
+            next_steps=next_steps,
         )
 
     def audit_goal(

@@ -34,6 +34,15 @@ from backend.models import (
 EventCallback = Callable[[GoalRun, EventLog], None]
 
 
+def _format_decision_feedback(decision: ReviewDecision) -> str:
+    """Combine Leader's review comment and concrete next_steps into clear Staff instructions."""
+    parts = [decision.feedback.strip()] if decision.feedback.strip() else []
+    if decision.next_steps:
+        numbered = "\n".join(f"{idx}. {step}" for idx, step in enumerate(decision.next_steps, start=1))
+        parts.append(f"What you MUST do next:\n{numbered}")
+    return "\n\n".join(parts) or "Leader requested revisions."
+
+
 class Orchestrator:
     """Runs a GoalRun from planning through Staff execution, verification, and Leader approval."""
 
@@ -214,7 +223,11 @@ class Orchestrator:
             return
 
         staff_agent = StaffAgent(role)
-        feedback = task.review.feedback if task.review and not task.review.approved else ""
+        feedback = (
+            _format_decision_feedback(task.review)
+            if task.review and not task.review.approved
+            else ""
+        )
         wt_mgr = GitWorktreeManager(workspace.root)
         use_wt = self.team.use_git_worktrees and wt_mgr.is_ready_repo()
         wt_path: Path | None = None
@@ -339,6 +352,7 @@ class Orchestrator:
 
                 decision = leader.review_task(task, task_ws)
                 task.review = decision
+                task.review_history.append(decision)
                 if decision.approved:
                     if wt_path is not None and wt_branch:
                         with self._git_merge_lock:
@@ -370,12 +384,13 @@ class Orchestrator:
                     return
 
                 task.status = TaskStatus.CHANGES_REQUESTED
-                feedback = decision.feedback or "Leader requested revisions."
+                feedback = _format_decision_feedback(decision)
+                next_hint = f" | Next: {'; '.join(decision.next_steps)}" if decision.next_steps else ""
                 self._emit(
                     run,
                     actor=self.team.leader.id,
                     event_type="changes_requested",
-                    message=f"Revision requested for '{task.title}': {feedback}",
+                    message=f"Leader commented for {role.id} on '{task.title}': {decision.feedback}{next_hint}",
                     level="warn",
                     task_id=task.id,
                     callback=callback,
@@ -604,7 +619,13 @@ class Orchestrator:
                         or audit_note
                         or "Please fix remaining integration/test issues."
                     )
-                    target_task.review = ReviewDecision(approved=False, feedback=fix_msg)
+                    loop_decision = ReviewDecision(
+                        approved=False,
+                        feedback=audit_note or fix_msg,
+                        next_steps=[fix_msg],
+                    )
+                    target_task.review = loop_decision
+                    target_task.review_history.append(loop_decision)
                     target_task.status = TaskStatus.PENDING
                     target_task.max_attempts = max(target_task.max_attempts, target_task.attempts + 1)
                     self._emit(

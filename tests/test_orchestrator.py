@@ -302,3 +302,5 @@ def test_leader_final_audit_loops_staff_until_approved(tmp_path, monkeypatch):
     assert finished.status == GoalStatus.COMPLETED
     assert any(e.event_type == "leader_fix_loop" for e in finished.events)
     assert finished.tasks[0].attempts >= 2
+    assert len(finished.tasks[0].review_history) >= 2
+    assert any(r.next_steps for r in finished.tasks[0].review_history)

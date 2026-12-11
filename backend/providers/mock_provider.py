@@ -201,15 +201,23 @@ class MockProvider(LLMProvider):
                     f"Verification command failed (exit {verification.get('exit_code')}): "
                     f"{verification.get('stderr') or verification.get('stdout')}"
                 ),
+                "next_steps": [
+                    "Read the failing command error output carefully.",
+                    "Fix the broken implementation inside your owned files and re-verify.",
+                ],
             }
         if not files_changed:
             return {
                 "approved": False,
                 "feedback": "No files were changed by the staff agent.",
+                "next_steps": [
+                    "Create or patch at least one file inside your owned_paths.",
+                ],
             }
         return {
             "approved": True,
             "feedback": "All acceptance criteria and automated checks passed cleanly.",
+            "next_steps": [],
         }
 
     def _mock_final_audit(self, ctx: dict[str, Any]) -> dict[str, Any]:
