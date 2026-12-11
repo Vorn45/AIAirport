@@ -1,0 +1,60 @@
+# Token-smart team: strong model THINKS, cheap models WORK / CHECK / REMEMBER.
+# Copy to .agentctl_state/team.yaml (or load with `agentctl init --team team.tiered.example.yaml`).
+# Needs ANTHROPIC_API_KEY and GEMINI_API_KEY in .env. Use provider: cli (agy, claude, codex) to use a
+# subscription login instead of API keys.
+team_name: "Token-Smart Squad"
+max_review_rounds: 2
+max_run_tokens: 400000            # hard stop for one run (0 = unlimited). Resume after raising it.
+skip_leader_review_on_failed_check: true   # failed tests go straight back to Staff, no review call
+
+# 1) MANAGER / THINKER: used only for understanding, planning and the final audit (few, important calls)
+leader:
+  id: leader
+  name: Tech Lead
+  role_type: leader
+  provider: anthropic
+  model: claude-sonnet-4-20250514
+  allowed_paths: ["**"]
+  can_write_files: false
+
+# 2) CHECKER: reviews each finished task (many calls, so keep it cheap)
+reviewer:
+  id: reviewer
+  name: Task Reviewer
+  role_type: leader
+  provider: gemini
+  model: gemini-3.5-flash
+  allowed_paths: ["**"]
+  can_write_files: false
+
+# 3) MEMORY: summarises the project once, reused every run (runs again only when the project changes)
+memory:
+  id: memory
+  name: Project Memory
+  role_type: staff
+  provider: gemini
+  model: gemini-3.5-flash-lite
+  allowed_paths: ["**"]
+  can_write_files: false
+
+# 4) WORKERS: do the actual editing (most tokens are spent here, so cheapest capable model)
+staff:
+  - id: backend_dev
+    name: Backend Engineer
+    provider: gemini
+    model: gemini-3.5-flash-lite
+    allowed_paths: ["backend/**", "app/**", "*.py"]
+    denied_paths: ["tests/**", "frontend/**"]
+  - id: frontend_dev
+    name: Frontend Engineer
+    provider: gemini
+    model: gemini-3.5-flash-lite
+    allowed_paths: ["frontend/**", "*.html", "*.css", "*.ts", "*.tsx"]
+    denied_paths: ["backend/**", "tests/**"]
+  - id: qa_engineer
+    name: QA Engineer
+    provider: cli          # e.g. antigravity (agy) on your own subscription
+    model: agy
+    cli_command: agy
+    allowed_paths: ["tests/**"]
+    denied_paths: ["backend/**", "frontend/**"]

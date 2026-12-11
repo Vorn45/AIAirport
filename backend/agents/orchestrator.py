@@ -16,7 +16,9 @@ from backend.control.conflict_guard import (
     LockConflictError,
 )
 from backend.control.git_worktree import GitWorktreeManager
+from backend.control.memory import ProjectMemory
 from backend.control.store import StateStore
+from backend.control.usage import BudgetExceeded, UsageTracker
 from backend.control.verifier import Verifier
 from backend.control.workspace import WorkspaceManager
 from backend.models import (
@@ -32,6 +34,10 @@ from backend.models import (
 
 
 EventCallback = Callable[[GoalRun, EventLog], None]
+
+
+class RunCancelled(Exception):
+    """Raised inside a Staff task when the human cancelled the run."""
 
 
 def _format_decision_feedback(decision: ReviewDecision) -> str:
@@ -59,6 +65,23 @@ class Orchestrator:
         self.max_parallel_staff = max(1, max_parallel_staff)
         self._state_lock = threading.RLock()
         self._git_merge_lock = threading.RLock()
+        self.cancel_event = threading.Event()
+        self.budget_hit = False
+        self.usage = UsageTracker(team.max_run_tokens)
+        self.memory = ProjectMemory(store.memory_dir)
+
+    def _new_leader(self) -> LeaderAgent:
+        leader = LeaderAgent(self.team)
+        leader.bind(self.usage, self.memory)
+        return leader
+
+    def cancel(self) -> None:
+        """Ask the run to stop at the next safe checkpoint (in-flight model calls finish first)."""
+        self.cancel_event.set()
+
+    def _check_cancelled(self) -> None:
+        if self.cancel_event.is_set():
+            raise RunCancelled()
 
     def _emit(
         self,
@@ -79,10 +102,27 @@ class Orchestrator:
         )
         with self._state_lock:
             run.events.append(evt)
+            run.usage = self.usage.snapshot()
             self.store.save_locks(self.guard.active_locks)
             self.store.save_run(run)
         if callback:
             callback(run, evt)
+
+    def _remember_lessons(self, run: GoalRun, audit_note: str) -> None:
+        """Store short, zero-token lessons so future runs on this project start smarter."""
+        lessons: list[str] = []
+        for task in run.tasks:
+            rejected = [d for d in task.review_history if not d.approved and d.feedback]
+            if rejected:
+                lessons.append(f"{task.assigned_role_id} needed revision on '{task.title}': {rejected[0].feedback}")
+            if task.verify_command and task.verification and task.verification.passed:
+                lessons.append(f"verify command that works here: {task.verify_command}")
+        if audit_note:
+            lessons.append(f"past goal '{run.goal[:60]}': {audit_note}")
+        try:
+            self.memory.add_lessons(run.workspace_dir, lessons[:4])
+        except OSError:  # memory is best-effort
+            pass
 
     def create_run(
         self,
@@ -115,7 +155,7 @@ class Orchestrator:
     ) -> bool:
         """Analyze the Project Object and clarify unclear goals with the human. Returns True if ready to proceed."""
         workspace = WorkspaceManager(run.workspace_dir, self.guard)
-        leader = LeaderAgent(self.team)
+        leader = self._new_leader()
         self._emit(
             run,
             actor=self.team.leader.id,
@@ -174,7 +214,7 @@ class Orchestrator:
             return run
 
         workspace = WorkspaceManager(run.workspace_dir, self.guard)
-        leader = LeaderAgent(self.team)
+        leader = self._new_leader()
 
         run.status = GoalStatus.PLANNING
         self._emit(
@@ -239,7 +279,7 @@ class Orchestrator:
             task.error = f"Assigned role '{task.assigned_role_id}' not found."
             return
 
-        staff_agent = StaffAgent(role)
+        staff_agent = StaffAgent(role, usage=self.usage)
         feedback = (
             _format_decision_feedback(task.review)
             if task.review and not task.review.approved
@@ -279,6 +319,7 @@ class Orchestrator:
                 )
 
             while task.attempts < task.max_attempts:
+                self._check_cancelled()
                 task.attempts += 1
                 task.status = TaskStatus.IN_PROGRESS
                 self._emit(
@@ -310,6 +351,7 @@ class Orchestrator:
                         max_skill_steps=effective_steps,
                         on_skill=_on_skill,
                         attachments=run.attachments,
+                        cancel_check=self._check_cancelled,
                     )
                     task.staff_notes = notes
                     task.files_changed = changes
@@ -368,7 +410,26 @@ class Orchestrator:
                         callback=callback,
                     )
 
-                decision = leader.review_task(task, task_ws)
+                self._check_cancelled()
+                decision = (
+                    leader.quick_reject(task)
+                    if self.team.skip_leader_review_on_failed_check
+                    else None
+                )
+                if decision is not None:
+                    self._emit(
+                        run,
+                        actor="orchestrator",
+                        event_type="review_skipped",
+                        message=(
+                            f"Check failed for '{task.title}': sent output straight back to "
+                            f"{role.id} (no review model call, saves tokens)."
+                        ),
+                        task_id=task.id,
+                        callback=callback,
+                    )
+                else:
+                    decision = leader.review_task(task, task_ws)
                 task.review = decision
                 task.review_history.append(decision)
                 if decision.approved:
@@ -440,6 +501,32 @@ class Orchestrator:
                 task_id=task.id,
                 callback=callback,
             )
+        except BudgetExceeded as exc:
+            self.budget_hit = True
+            self.cancel_event.set()  # stop every other task too
+            task.status = TaskStatus.PENDING  # resumable after raising the budget
+            task.error = str(exc)
+            self._emit(
+                run,
+                actor="orchestrator",
+                event_type="budget_exceeded",
+                message=str(exc),
+                level="error",
+                task_id=task.id,
+                callback=callback,
+            )
+        except RunCancelled:
+            task.status = TaskStatus.PENDING  # resumable: not a failure
+            task.error = "Cancelled by user."
+            self._emit(
+                run,
+                actor="orchestrator",
+                event_type="task_cancelled",
+                message=f"Task '{task.title}' stopped because the run was cancelled.",
+                level="warn",
+                task_id=task.id,
+                callback=callback,
+            )
         except Exception as exc:  # pragma: no cover - defensive guard
             task.status = TaskStatus.FAILED
             task.error = str(exc)
@@ -503,7 +590,7 @@ class Orchestrator:
                 if newly_blocked:
                     status_by_id = {t.id: t.status for t in run.tasks}
 
-                ready = [
+                ready = [] if self.cancel_event.is_set() else [
                     t
                     for t in run.tasks
                     if t.status == TaskStatus.PENDING
@@ -555,7 +642,14 @@ class Orchestrator:
                 resumed = [
                     t
                     for t in run.tasks
-                    if t.status in {TaskStatus.FAILED, TaskStatus.BLOCKED}
+                    if t.status
+                    in {
+                        TaskStatus.FAILED,
+                        TaskStatus.BLOCKED,
+                        TaskStatus.IN_PROGRESS,
+                        TaskStatus.SUBMITTED,
+                        TaskStatus.CHECKING,
+                    }
                 ]
                 if resumed:
                     for t in resumed:
@@ -573,7 +667,7 @@ class Orchestrator:
 
             workspace = WorkspaceManager(run.workspace_dir, self.guard)
             verifier = Verifier(run.workspace_dir)
-            leader = LeaderAgent(self.team)
+            leader = self._new_leader()
 
             final_cmd = verify_command or self.team.default_verify_command
             max_global_rounds = (
@@ -589,9 +683,13 @@ class Orchestrator:
             audit_note = ""
 
             for global_round in range(1, max_global_rounds + 1):
+                if self.cancel_event.is_set():
+                    break
                 run.status = GoalStatus.EXECUTING
                 self.store.save_run(run)
                 self._execute_pending_tasks(run, workspace, verifier, leader, callback)
+                if self.cancel_event.is_set():
+                    break
 
                 all_approved = all(t.status == TaskStatus.APPROVED for t in run.tasks)
                 if not all_approved:
@@ -682,7 +780,37 @@ class Orchestrator:
                         callback=callback,
                     )
 
-            if all_approved and final_check_ok and audit_ok:
+            self._emit(
+                run,
+                actor="orchestrator",
+                event_type="usage_summary",
+                message=self.usage.summary_line(),
+                callback=callback,
+            )
+            if (
+                all_approved
+                and final_check_ok
+                and audit_ok
+                and not self.cancel_event.is_set()
+            ):
+                self._remember_lessons(run, audit_note)
+
+            if self.cancel_event.is_set():
+                run.status = GoalStatus.FAILED
+                run.final_summary = (
+                    f"Stopped: {self.usage.summary_line()} Raise `max_run_tokens` and execute again to resume."
+                    if self.budget_hit
+                    else "Run cancelled by user. Execute it again to resume unfinished tasks."
+                )
+                self._emit(
+                    run,
+                    actor="orchestrator",
+                    event_type="run_cancelled",
+                    message=run.final_summary,
+                    level="warn",
+                    callback=callback,
+                )
+            elif all_approved and final_check_ok and audit_ok:
                 if run.auto_approve:
                     run.status = GoalStatus.COMPLETED
                     run.final_summary = (

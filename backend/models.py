@@ -80,7 +80,16 @@ class TeamConfig(BaseModel):
     default_verify_command: str = ""
     use_git_worktrees: bool = False
     max_skill_steps: int = 6
+    # --- token savings ---
+    max_run_tokens: int = 0  # hard budget per run across all models; 0 = unlimited
+    # Skip the (expensive) Leader review when the automated check already failed for a real
+    # code reason: the failure output goes straight back to Staff.
+    skip_leader_review_on_failed_check: bool = True
     leader: AgentRole
+    # Optional cheaper model that does the per-task review/check instead of the Leader.
+    reviewer: AgentRole | None = None
+    # Optional cheap model that writes the compact project memory digest reused across runs.
+    memory: AgentRole | None = None
     staff: list[AgentRole] = Field(default_factory=list)
 
     def get_role(self, role_id: str) -> AgentRole | None:
@@ -198,6 +207,7 @@ class GoalRun(BaseModel):
     tasks: list[AgentTask] = Field(default_factory=list)
     events: list[EventLog] = Field(default_factory=list)
     final_summary: str = ""
+    usage: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 

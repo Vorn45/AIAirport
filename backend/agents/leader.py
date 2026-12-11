@@ -13,7 +13,9 @@ from backend.control.conflict_guard import (
     LockConflictError,
     patterns_overlap,
 )
+from backend.control.memory import ProjectMemory
 from backend.control.metrics import detect_project_stack
+from backend.control.usage import BudgetExceeded
 from backend.control.skills import build_project_object, run_read_skill
 from backend.control.workspace import WorkspaceManager
 from backend.models import (
@@ -25,6 +27,7 @@ from backend.models import (
     TeamConfig,
 )
 from backend.providers import create_provider
+from backend.providers.base import ResilientProvider
 
 
 LEADER_UNDERSTAND_SYSTEM = """You are the Leader (Tech Lead) analyzing a Project Object, any attached files/screenshots, and a human's goal BEFORE planning tasks.
@@ -255,10 +258,41 @@ def _sanitize_staff_role(
 class LeaderAgent:
     """Plans goals into scoped Staff tasks and runs the final review gate."""
 
-    def __init__(self, team: TeamConfig) -> None:
+    def __init__(
+        self,
+        team: TeamConfig,
+        usage: Any = None,
+        memory: ProjectMemory | None = None,
+    ) -> None:
         self.team = team
-        self.provider = create_provider(team.leader)
+        self.usage = usage
+        self.memory = memory
+        self.provider = create_provider(team.leader, usage)
+        # Per-task review can run on a cheaper model than planning/auditing.
+        self.review_provider = (
+            create_provider(team.reviewer, usage) if team.reviewer is not None else self.provider
+        )
         self.last_added_roles: list[AgentRole] = []
+        self._digest_cache: dict[str, str] = {}
+
+    def bind(self, usage: Any, memory: ProjectMemory | None) -> None:
+        """Attach the run's token tracker and project memory after construction."""
+        self.usage = usage
+        self.memory = memory
+        for prov in {id(self.provider): self.provider, id(self.review_provider): self.review_provider}.values():
+            if isinstance(prov, ResilientProvider):
+                prov.usage = usage
+
+    def _memory_digest(self, workspace: WorkspaceManager | None, project_obj: dict[str, Any]) -> str:
+        """Compact project digest (+ lessons) from memory; empty string when memory is disabled."""
+        if self.memory is None or workspace is None:
+            return ""
+        key = str(workspace.root)
+        if key not in self._digest_cache:
+            self._digest_cache[key] = self.memory.get_digest(
+                workspace.root, project_obj, self.team, self.usage
+            )
+        return self._digest_cache[key]
 
     def understand_goal(
         self,
@@ -280,12 +314,19 @@ class LeaderAgent:
             ]
             attached_block = f"\nATTACHED USER FILES:\n{json.dumps(items, indent=2)}\n"
 
-        prompt = (
-            f"HUMAN GOAL:\n{goal}\n\n"
-            f"PROJECT OBJECT (manifests, stack, symbols, files):\n"
-            f"{json.dumps(project_obj, indent=2)[:14000]}\n"
-            f"{attached_block}"
-        )
+        digest = self._memory_digest(workspace, project_obj)
+        if digest:
+            project_block = (
+                "PROJECT MEMORY (compact digest of manifests, stack, structure and past lessons):\n"
+                f"{digest}\n"
+                f"STACK: {json.dumps(project_obj.get('stack', []))}\n"
+            )
+        else:
+            project_block = (
+                "PROJECT OBJECT (manifests, stack, symbols, files):\n"
+                f"{json.dumps(project_obj, indent=2)[:14000]}\n"
+            )
+        prompt = f"HUMAN GOAL:\n{goal}\n\n{project_block}{attached_block}"
         ctx: dict[str, Any] = {
             "phase": "leader_understand",
             "goal": goal,
@@ -347,11 +388,15 @@ class LeaderAgent:
         project_obj = build_project_object(workspace) if workspace is not None else {}
 
         host_os = "Windows (cmd.exe — NEVER use POSIX commands like 'test -f', 'rm', or 'grep')" if os.name == "nt" else os.name
+        digest = self._memory_digest(workspace, project_obj) if project_obj else ""
+        memory_block = f"PROJECT MEMORY:\n{digest}\n\n" if digest else ""
+        symbols_cap = 3000 if digest else 6000
         base_prompt = (
             f"GOAL:\n{goal}\n\n"
             f"HOST_OS: {host_os}\n"
             f"DETECTED PROJECT STACK: {json.dumps(detected_stack or ['New/Unspecified — follow language requested in GOAL'])}\n\n"
-            f"PROJECT OBJECT SUMMARY:\n{json.dumps({'manifests': list(project_obj.get('manifests', {}).keys()), 'symbols': project_obj.get('symbols', {})}, indent=2)[:6000]}\n\n"
+            f"{memory_block}"
+            f"PROJECT OBJECT SUMMARY:\n{json.dumps({'manifests': list(project_obj.get('manifests', {}).keys()), 'symbols': project_obj.get('symbols', {})}, indent=2)[:symbols_cap]}\n\n"
             f"STAFF ROLES:\n{json.dumps(staff_summary, indent=2)}\n\n"
             f"EXISTING WORKSPACE FILES ({len(workspace_files)} total):\n"
             f"{json.dumps(workspace_files[:150], indent=2)}\n"
@@ -444,6 +489,38 @@ class LeaderAgent:
 
         raise ValueError(f"Leader failed to produce a valid conflict-free plan: {last_error}")
 
+    def quick_reject(self, task: AgentTask) -> ReviewDecision | None:
+        """Reject without a model call when the automated check failed for a real code reason.
+
+        Returns None (=> ask the reviewer model) when the check passed, or when it failed because
+        the verify command itself is broken for this OS (so the reviewer can repair it) or timed out.
+        """
+        check = task.verification
+        if check is None or check.passed:
+            return None
+        output = (check.stderr or check.stdout).strip()
+        lowered = output.lower()
+        broken_command = (
+            check.exit_code in {127, 9009, -1}
+            or "is not recognized as an internal or external command" in lowered
+            or "command not found" in lowered
+            or "timed out" in lowered
+        )
+        if broken_command:
+            return None
+        tail = output[-1200:]
+        return ReviewDecision(
+            approved=False,
+            feedback=(
+                f"Automated check '{check.command}' FAILED (exit {check.exit_code}). "
+                f"Output:\n{tail}"
+            ),
+            next_steps=[
+                "Read the failure output above and find the root cause.",
+                f"Fix the code inside {task.owned_paths}, run the check yourself, then re-submit.",
+            ],
+        )
+
     def review_task(self, task: AgentTask, workspace: WorkspaceManager) -> ReviewDecision:
         """Review a Staff agent's deliverables, recommend fixes, and point Staff to next steps."""
         verify_failed = bool(task.verification and not task.verification.passed)
@@ -485,7 +562,9 @@ class LeaderAgent:
             "files_changed": [c.model_dump(mode="json") for c in task.files_changed],
         }
         try:
-            raw = self.provider.complete_json(LEADER_REVIEW_SYSTEM, prompt, context=ctx)
+            raw = self.review_provider.complete_json(LEADER_REVIEW_SYSTEM, prompt, context=ctx)
+        except BudgetExceeded:
+            raise
         except Exception as exc:
             if verify_failed:
                 return ReviewDecision(

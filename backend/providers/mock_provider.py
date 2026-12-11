@@ -30,6 +30,9 @@ class MockProvider(LLMProvider):
             return self._mock_final_audit(ctx)
         if phase == "leader_learn_roles":
             return self._mock_learn_roles(ctx)
+        if phase == "memory_digest":
+            proj = ctx.get("project_object") or {}
+            return {"digest": f"Mock memory: {proj.get('file_count', 0)} files, stack {proj.get('stack', [])}."}
         return {"ok": True, "note": "Mock response"}
 
     def _mock_understand(self, ctx: dict[str, Any]) -> dict[str, Any]:

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from typing import Any
 
+from backend.config import settings
 from backend.providers.base import (
     LLMProvider,
     ProviderError,
@@ -70,12 +71,26 @@ class CLIProvider(LLMProvider):
             ]
             if self.model.startswith("gemini-"):
                 cmd.extend(["--model", self.model])
-            # agy -p takes prompt directly as flag value (cap safely for Windows CreateProcess limits)
-            prompt_arg = combined_prompt[:24000] if len(combined_prompt) > 24000 else combined_prompt
+            # agy -p takes prompt directly as flag value (cap safely for Windows CreateProcess limits).
+            # Keep head AND tail so the trailing instructions (e.g. "FINAL STEP: submit") survive.
+            limit = 24000
+            if len(combined_prompt) > limit:
+                half = limit // 2
+                prompt_arg = (
+                    combined_prompt[:half]
+                    + "\n...[middle of prompt truncated for command-line length limit]...\n"
+                    + combined_prompt[-half:]
+                )
+            else:
+                prompt_arg = combined_prompt
             cmd.append(f"-p={prompt_arg}")
             return cmd, False, False
         if lower in {"claude", "claude-code"}:
-            return ["claude", "-p", "--output-format", "text"], False, True
+            cmd = ["claude", "-p", "--output-format", "text"]
+            # Pick the Claude model for this role (e.g. "sonnet", "opus", "haiku" or a full model id).
+            if self.model and self.model.lower() not in {"claude", "claude-code"}:
+                cmd.extend(["--model", self.model])
+            return cmd, False, True
         if lower == "codex":
             return ["codex", "exec", "-"], False, True
         if lower == "gemini":
@@ -133,10 +148,13 @@ class CLIProvider(LLMProvider):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=180,
+                timeout=settings.agentctl_cli_timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise ProviderError(f"CLI agent '{self.cli_command}' timed out after 180s.") from exc
+            raise ProviderError(
+                f"CLI agent '{self.cli_command}' timed out after {settings.agentctl_cli_timeout}s.",
+                retryable=True,
+            ) from exc
         except OSError as exc:
             raise ProviderError(f"Failed to launch CLI agent '{self.cli_command}': {exc}") from exc
 

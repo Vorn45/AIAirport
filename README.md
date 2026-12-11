@@ -25,6 +25,14 @@
 
 ## Quick Start
 
+### 0. Set up Python (first time)
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
 ### 1. Run the Offline Demo (No API keys needed)
 
 ```powershell

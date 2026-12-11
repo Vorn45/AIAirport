@@ -12,6 +12,7 @@ from backend.providers.base import (
     ProviderError,
     extract_image_attachments,
     extract_json_object,
+    http_error,
 )
 
 
@@ -74,8 +75,14 @@ class GeminiProvider(LLMProvider):
                 break
         assert resp is not None
         if resp.status_code >= 400:
-            raise ProviderError(f"Gemini API error {resp.status_code}: {resp.text[:500]}")
+            raise http_error("Gemini", resp.status_code, resp.text)
         data = resp.json()
+        u = data.get("usageMetadata") or {}
+        if u:
+            self.last_usage = {
+                "input": int(u.get("promptTokenCount", 0)),
+                "output": int(u.get("candidatesTokenCount", 0)) + int(u.get("thoughtsTokenCount", 0) or 0),
+            }
         candidates = data.get("candidates", [])
         if not candidates:
             raise ProviderError(f"Gemini returned no candidates: {data}")

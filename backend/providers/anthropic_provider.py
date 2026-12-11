@@ -11,6 +11,7 @@ from backend.providers.base import (
     ProviderError,
     extract_image_attachments,
     extract_json_object,
+    http_error,
 )
 
 
@@ -66,8 +67,16 @@ class AnthropicProvider(LLMProvider):
         with httpx.Client(timeout=120.0) as client:
             resp = client.post(self.API_URL, headers=headers, json=payload)
         if resp.status_code >= 400:
-            raise ProviderError(f"Anthropic API error {resp.status_code}: {resp.text[:500]}")
+            raise http_error("Anthropic", resp.status_code, resp.text)
         data = resp.json()
+        u = data.get("usage") or {}
+        if u:
+            self.last_usage = {
+                "input": int(u.get("input_tokens", 0))
+                + int(u.get("cache_creation_input_tokens", 0) or 0)
+                + int(u.get("cache_read_input_tokens", 0) or 0),
+                "output": int(u.get("output_tokens", 0)),
+            }
         blocks = data.get("content", [])
         text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         return extract_json_object(text)

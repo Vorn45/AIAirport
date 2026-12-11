@@ -9,15 +9,18 @@ import subprocess
 import sys
 import time
 
+from backend.config import settings
 from backend.models import VerificationCheck
 
 
 class Verifier:
     """Executes verification commands (tests, linters, syntax checks) in the workspace."""
 
-    def __init__(self, workspace_dir: str | Path, timeout_seconds: int = 60) -> None:
+    def __init__(self, workspace_dir: str | Path, timeout_seconds: int | None = None) -> None:
         self.workspace = Path(workspace_dir).resolve()
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = (
+            timeout_seconds if timeout_seconds is not None else settings.agentctl_verify_timeout
+        )
 
     def _build_env(self) -> dict[str, str]:
         env = os.environ.copy()

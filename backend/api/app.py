@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 from pathlib import Path
 import subprocess
 import sys
 import threading
 from typing import AsyncGenerator
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -28,7 +29,7 @@ from backend.control.metrics import (
     inspect_project_workspace,
 )
 from backend.control.skills import SKILL_CATALOG
-from backend.control.store import StateStore
+from backend.control.store import StateStore, atomic_write_text
 from backend.control.workspace import WorkspaceManager
 from backend.models import (
     AgentRole,
@@ -91,16 +92,29 @@ class LearnWorkspaceRequest(BaseModel):
 
 
 def _write_env_file(env_path: Path) -> None:
-    lines = [
-        f"GEMINI_API_KEY={settings.gemini_api_key}",
-        f"ANTHROPIC_API_KEY={settings.anthropic_api_key}",
-        f"OPENAI_API_KEY={settings.openai_api_key}",
-        f"OPENAI_BASE_URL={settings.openai_base_url}",
-        f"AGENTCTL_STATE_DIR={settings.agentctl_state_dir}",
-        f"AGENTCTL_DEFAULT_WORKSPACE={settings.agentctl_default_workspace}",
-        "",
-    ]
-    env_path.write_text("\n".join(lines), encoding="utf-8")
+    """Update only the managed keys in .env, preserving every other line the user wrote."""
+    managed = {
+        "GEMINI_API_KEY": settings.gemini_api_key,
+        "ANTHROPIC_API_KEY": settings.anthropic_api_key,
+        "OPENAI_API_KEY": settings.openai_api_key,
+        "OPENAI_BASE_URL": settings.openai_base_url,
+        "AGENTCTL_STATE_DIR": settings.agentctl_state_dir,
+        "AGENTCTL_DEFAULT_WORKSPACE": settings.agentctl_default_workspace,
+    }
+    existing = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    written: set[str] = set()
+    lines: list[str] = []
+    for line in existing:
+        key = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else ""
+        if key in managed:
+            lines.append(f"{key}={managed[key]}")
+            written.add(key)
+        else:
+            lines.append(line)
+    for key, value in managed.items():
+        if key not in written:
+            lines.append(f"{key}={value}")
+    atomic_write_text(env_path, "\n".join(lines).rstrip("\n") + "\n")
 
 
 def create_app(
@@ -117,7 +131,28 @@ def create_app(
     )
     resolved_env = Path(env_file).resolve() if env_file else (Path.cwd() / ".env").resolve()
     store = StateStore(resolved_state)
+    # Runs run in daemon threads, so anything still "executing" on disk died with the last process.
+    store.recover_interrupted_runs()
     guard = ConflictGuard(store.load_locks())
+
+    # run_id -> Orchestrator for runs executing in THIS process (used for cancel / double-start guard)
+    active_runs: dict[str, Orchestrator] = {}
+    active_lock = threading.Lock()
+
+    def _start_worker(orchestrator: Orchestrator, run: GoalRun, *args: object) -> None:
+        with active_lock:
+            if run.id in active_runs:
+                raise HTTPException(status_code=409, detail=f"Run '{run.id}' is already executing.")
+            active_runs[run.id] = orchestrator
+
+        def _target() -> None:
+            try:
+                orchestrator.execute_run(run, *args)  # type: ignore[arg-type]
+            finally:
+                with active_lock:
+                    active_runs.pop(run.id, None)
+
+        threading.Thread(target=_target, daemon=True).start()
 
     # Seed team config if not present yet
     fallback_yaml = Path.cwd() / "team.example.yaml"
@@ -129,13 +164,34 @@ def create_app(
         version=__version__,
         description="Structured Leader-and-Staff multi-agent control plane.",
     )
+    # Only the local UI origins may call the API from a browser (override with AGENTCTL_ALLOWED_ORIGINS).
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=settings.allowed_origins(),
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def require_api_token(request: Request, call_next):  # type: ignore[no-untyped-def]
+        token = settings.agentctl_api_token.strip()
+        path = request.url.path
+        if (
+            token
+            and path.startswith("/api/")
+            and path != "/api/health"
+            and request.method != "OPTIONS"
+        ):
+            auth = request.headers.get("authorization", "")
+            supplied = (
+                auth[7:].strip()
+                if auth.lower().startswith("bearer ")
+                else request.headers.get("x-api-token") or request.query_params.get("token") or ""
+            )
+            if not hmac.compare_digest(supplied.encode(), token.encode()):
+                return JSONResponse({"detail": "Invalid or missing API token."}, status_code=401)
+        return await call_next(request)
 
     def _get_team() -> TeamConfig:
         team = store.load_team_config(fallback_yaml)
@@ -332,13 +388,25 @@ def create_app(
     @app.post("/api/uploads", response_model=list[AttachmentRef])
     def upload_files(req: UploadBatchRequest) -> list[AttachmentRef]:
         saved: list[AttachmentRef] = []
+        limit = settings.agentctl_max_upload_bytes
+        total = 0
         for item in req.files:
+            # base64 inflates by ~4/3: reject obviously oversized payloads before decoding
+            if len(item.content_base64) > limit * 4 // 3 + 8:
+                raise HTTPException(
+                    status_code=413, detail=f"'{item.filename}' exceeds the {limit} byte upload limit."
+                )
             try:
                 raw_bytes = base64.b64decode(item.content_base64)
             except Exception as exc:
                 raise HTTPException(
                     status_code=400, detail=f"Invalid base64 for '{item.filename}': {exc}"
                 ) from exc
+            total += len(raw_bytes)
+            if len(raw_bytes) > limit or total > limit * 2:
+                raise HTTPException(
+                    status_code=413, detail=f"Upload too large (limit {limit} bytes per file)."
+                )
             saved.append(store.save_upload(item.filename, item.content_type, raw_bytes))
         return saved
 
@@ -371,12 +439,7 @@ def create_app(
             )
 
         if req.execute:
-            worker = threading.Thread(
-                target=orchestrator.execute_run,
-                args=(run, verify_cmd, req.clarify_if_unclear),
-                daemon=True,
-            )
-            worker.start()
+            _start_worker(orchestrator, run, verify_cmd, req.clarify_if_unclear)
         return run
 
     @app.post("/api/runs/{run_id}/clarify", response_model=GoalRun)
@@ -401,12 +464,7 @@ def create_app(
         if req.proceed:
             team = _get_team()
             orchestrator = Orchestrator(team=team, store=store, guard=guard)
-            worker = threading.Thread(
-                target=orchestrator.execute_run,
-                args=(run, "", False),
-                daemon=True,
-            )
-            worker.start()
+            _start_worker(orchestrator, run, "", False)
         return run
 
     @app.post("/api/runs/{run_id}/execute", response_model=GoalRun)
@@ -416,13 +474,20 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
         team = _get_team()
         orchestrator = Orchestrator(team=team, store=store, guard=guard)
-        worker = threading.Thread(
-            target=orchestrator.execute_run,
-            args=(run, ""),
-            daemon=True,
-        )
-        worker.start()
+        _start_worker(orchestrator, run, "")
         return run
+
+    @app.post("/api/runs/{run_id}/cancel")
+    def cancel_run(run_id: str) -> dict[str, object]:
+        """Stop a running goal at the next checkpoint; unfinished tasks stay resumable."""
+        with active_lock:
+            orchestrator = active_runs.get(run_id)
+        if orchestrator is None:
+            if store.get_run(run_id) is None:
+                raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+            return {"cancelling": False, "detail": "Run is not executing."}
+        orchestrator.cancel()
+        return {"cancelling": True}
 
     @app.post("/api/runs/{run_id}/approve-all", response_model=GoalRun)
     def approve_all_run(run_id: str) -> GoalRun:

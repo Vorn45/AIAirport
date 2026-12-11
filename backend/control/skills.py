@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import PurePath
 import re
+import shlex
 from typing import Any
 
+from backend.config import settings
 from backend.control.metrics import detect_project_stack
 from backend.control.verifier import Verifier
 from backend.control.workspace import WorkspaceManager
@@ -37,6 +40,60 @@ SKILL_CATALOG: dict[str, dict[str, str]] = {
         "description": "Execute run/build/test commands inside the project zone and inspect output.",
     },
 }
+
+# Executables a Staff agent may run through the `run_command` skill (policy "allowlist").
+# This is a guardrail against runaway/destructive commands, NOT a sandbox: test runners and
+# interpreters can still execute arbitrary project code. Use git worktrees / containers for isolation.
+RUN_COMMAND_ALLOWED_EXECUTABLES = frozenset(
+    {
+        "python", "python3", "py", "pytest", "ruff", "mypy", "black", "flake8",
+        "node", "npm", "npx", "pnpm", "yarn", "tsc", "vitest", "jest", "eslint", "prettier",
+        "go", "cargo", "rustc", "mvn", "mvnw", "gradle", "gradlew", "dotnet", "javac", "java",
+        "make", "php", "composer", "git",
+    }
+)
+_GIT_READONLY = frozenset(
+    {"status", "diff", "log", "show", "ls-files", "grep", "rev-parse", "blame"}
+)
+_BLOCKED_ARGS = frozenset({"publish", "uninstall", "--global", "-g", "--force", "--hard"})
+_SHELL_META = ("&", "|", ";", ">", "<", "`", "$(", "\n", "\r")
+
+
+def check_run_command(command: str) -> str | None:
+    """Return a human-readable reason if `command` violates the run_command policy, else None."""
+    if settings.agentctl_run_command_policy.strip().lower() == "open":
+        return None
+    cmd = command.strip()
+    # Strip quoted segments so metacharacters inside string literals (python -c "a|b") are fine.
+    unquoted = re.sub(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'", "", cmd)
+    for meta in _SHELL_META:
+        if meta in unquoted:
+            return (
+                f"Shell chaining/redirection ({meta.strip() or 'newline'!r}) is not allowed in run_command. "
+                "Run one command per call."
+            )
+    try:
+        tokens = shlex.split(cmd, posix=False)
+    except ValueError as exc:
+        return f"Could not parse command: {exc}"
+    if not tokens:
+        return "Command cannot be empty."
+    exe = PurePath(tokens[0].strip("\"'")).name.lower()
+    for ext in (".exe", ".cmd", ".bat"):
+        if exe.endswith(ext):
+            exe = exe[: -len(ext)]
+    if exe not in RUN_COMMAND_ALLOWED_EXECUTABLES:
+        return (
+            f"Executable '{exe}' is not allowed in run_command. Allowed: "
+            f"{', '.join(sorted(RUN_COMMAND_ALLOWED_EXECUTABLES))}."
+        )
+    if exe == "git" and (len(tokens) < 2 or tokens[1] not in _GIT_READONLY):
+        return f"Only read-only git commands are allowed: {', '.join(sorted(_GIT_READONLY))}."
+    bad = [t for t in tokens[1:] if t.lower() in _BLOCKED_ARGS]
+    if bad:
+        return f"Argument {bad[0]!r} is not allowed in run_command."
+    return None
+
 
 KEY_PROJECT_FILES = (
     "README.md",
@@ -156,6 +213,9 @@ def run_read_skill(
         command = str(payload.get("command", "")).strip()
         if not command:
             return {"skill": "run_command", "error": "Command cannot be empty."}
+        violation = check_run_command(command)
+        if violation:
+            return {"skill": "run_command", "error": f"Blocked by command policy: {violation}"}
         check = Verifier(workspace.root, timeout_seconds=45).run(command)
         return {
             "skill": "run_command",

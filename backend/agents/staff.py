@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 from typing import Any, Callable
 
@@ -53,13 +54,57 @@ Option B — Submit your file changes:
 
 SkillEventHook = Callable[[str, str], None]
 
+KEEP_FULL_RECENT = 2  # most recent observations are always sent in full
+OLD_OBSERVATION_CHARS = 700
+
+
+def _is_owned(path: str, owned_paths: list[str]) -> bool:
+    norm = path.replace("\\", "/").lstrip("./")
+    return any(
+        fnmatch.fnmatch(norm, pat) or norm.startswith(pat.rstrip("*").rstrip("/") + "/") or norm == pat
+        for pat in owned_paths
+    )
+
+
+def compact_history(history: list[dict[str, Any]], owned_paths: list[str]) -> list[dict[str, Any]]:
+    """Shrink older skill observations so each step doesn't re-send everything it ever read.
+
+    Recent observations and reads of files this task owns (needed for exact-match patches) stay
+    in full; project dumps, listings, searches and old command output are cut down.
+    """
+    compacted: list[dict[str, Any]] = []
+    cutoff = len(history) - KEEP_FULL_RECENT
+    for idx, entry in enumerate(history):
+        call, result = entry["call"], entry["result"]
+        action = str(call.get("action", ""))
+        if action == "analyze_project" and isinstance(result.get("project_object"), dict):
+            obj = result["project_object"]
+            result = {
+                "skill": "analyze_project",
+                "stack": obj.get("stack"),
+                "file_count": obj.get("file_count"),
+                "manifests": list((obj.get("manifests") or {}).keys()),
+                "note": "full project object omitted: see PROJECT OBJECT in the prompt",
+            }
+        elif idx < cutoff:
+            keep = action == "read_file" and _is_owned(str(call.get("path", "")), owned_paths)
+            if not keep:
+                text = json.dumps(result)
+                if len(text) > OLD_OBSERVATION_CHARS:
+                    result = {
+                        "truncated": text[:OLD_OBSERVATION_CHARS],
+                        "note": "older observation truncated; repeat the call if you need it again",
+                    }
+        compacted.append({"call": call, "result": result})
+    return compacted
+
 
 class StaffAgent:
     """Executes a single AgentTask within the workspace under ConflictGuard enforcement."""
 
-    def __init__(self, role: AgentRole) -> None:
+    def __init__(self, role: AgentRole, usage: Any = None) -> None:
         self.role = role
-        self.provider = create_provider(role)
+        self.provider = create_provider(role, usage)
 
     def execute_task(
         self,
@@ -70,6 +115,7 @@ class StaffAgent:
         max_skill_steps: int = 6,
         on_skill: SkillEventHook | None = None,
         attachments: list[AttachmentRef] | None = None,
+        cancel_check: Callable[[], None] | None = None,
     ) -> tuple[str, list[FileChange]]:
         """Run optional read/search skill steps, then apply patch/write operations through ConflictGuard."""
         existing_files = workspace.list_files(limit=300)
@@ -134,9 +180,14 @@ class StaffAgent:
         steps = max(1, max_skill_steps)
         raw: dict[str, Any] = {}
         for step in range(steps):
+            if cancel_check:
+                cancel_check()  # raises RunCancelled between model calls
             prompt = base_prompt
             if history:
-                prompt += f"\nSKILL OBSERVATIONS SO FAR:\n{json.dumps(history, indent=2)}\n"
+                prompt += (
+                    "\nSKILL OBSERVATIONS SO FAR:\n"
+                    f"{json.dumps(compact_history(history, task.owned_paths), indent=1)}\n"
+                )
             if step == steps - 1:
                 prompt += "\nFINAL STEP: You MUST now return action='submit' with your operations."
 

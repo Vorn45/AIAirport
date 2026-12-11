@@ -11,6 +11,7 @@ from backend.providers.base import (
     ProviderError,
     extract_image_attachments,
     extract_json_object,
+    http_error,
 )
 
 
@@ -67,7 +68,13 @@ class OpenAIProvider(LLMProvider):
         with httpx.Client(timeout=120.0) as client:
             resp = client.post(url, headers=headers, json=payload)
         if resp.status_code >= 400:
-            raise ProviderError(f"OpenAI API error {resp.status_code}: {resp.text[:500]}")
+            raise http_error("OpenAI", resp.status_code, resp.text)
         data = resp.json()
+        u = data.get("usage") or {}
+        if u:
+            self.last_usage = {
+                "input": int(u.get("prompt_tokens", 0)),
+                "output": int(u.get("completion_tokens", 0)),
+            }
         text = data["choices"][0]["message"]["content"]
         return extract_json_object(text)
