@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any
 
@@ -52,6 +53,7 @@ STRICT RULES TO PREVENT WORK CONFLICTS:
 4. Use `depends_on` (list of task ids) when one task needs another task's files first (for example, QA tests depending on Backend code).
 5. ALWAYS match the project's EXISTING language & tech stack from `DETECTED PROJECT STACK` and `EXISTING WORKSPACE FILES` (e.g., Java/Spring, JavaScript/TypeScript/Node/Vue/React, Go, C#, PHP, Rust, Python). Do NOT default to Python unless the project is Python or the user asked for Python.
 6. For `verify_command`, scope implementation tasks to checking ONLY their own files (e.g., `python -m py_compile app/core.py` or `npx tsc --noEmit`) — NEVER run the full `pytest` / test suite on an implementation task if `qa_engineer` still needs to update/fix tests downstream! Put full test runs on the QA/test task.
+7. Respect `HOST_OS`: on Windows (`cmd.exe`), NEVER use POSIX/bash commands like `test -f`, `test ! -f`, `rm -rf`, `grep`, or `cat` in `verify_command` (use `python -c ...`, `node -e ...`, `pytest`, `npm test`, etc., or `""`).
 
 If you need to inspect existing files or trace errors first, call a read skill before finalizing your plan:
   {"action": "analyze_project"}
@@ -91,6 +93,7 @@ Check whether:
 3. There are no defects, edge-case bugs, or missing pieces.
 
 CRITICAL: If the Staff work is NOT yet correct (or verification failed), set `approved: false`, explain clearly what is wrong in `feedback`, AND provide concrete `next_steps` pointing directly to that Staff role on what to fix next.
+Also: if `verify_command` failed ONLY because the command itself used a missing/invalid OS syntax (like `'test'` on Windows) rather than a code bug, set `"updated_verify_command"` to a valid cross-platform replacement command (or `""` if none is needed) so the next attempt can verify cleanly!
 
 Return JSON matching this exact schema:
 {
@@ -98,7 +101,8 @@ Return JSON matching this exact schema:
   "feedback": "clear review comment explaining what passed or exactly what is not yet correct",
   "next_steps": [
     "Specific step 1 telling the Staff member what to do next"
-  ]
+  ],
+  "updated_verify_command": null
 }"""
 
 LEADER_FINAL_AUDIT_SYSTEM = """You are the Leader (Tech Lead) performing the FINAL end-to-end check across ALL Staff deliverables before approving the entire GoalRun.
@@ -338,8 +342,10 @@ class LeaderAgent:
         )
         project_obj = build_project_object(workspace) if workspace is not None else {}
 
+        host_os = "Windows (cmd.exe — NEVER use POSIX commands like 'test -f', 'rm', or 'grep')" if os.name == "nt" else os.name
         base_prompt = (
             f"GOAL:\n{goal}\n\n"
+            f"HOST_OS: {host_os}\n"
             f"DETECTED PROJECT STACK: {json.dumps(detected_stack or ['New/Unspecified — follow language requested in GOAL'])}\n\n"
             f"PROJECT OBJECT SUMMARY:\n{json.dumps({'manifests': list(project_obj.get('manifests', {}).keys()), 'symbols': project_obj.get('symbols', {})}, indent=2)[:6000]}\n\n"
             f"STAFF ROLES:\n{json.dumps(staff_summary, indent=2)}\n\n"
@@ -452,9 +458,12 @@ class LeaderAgent:
                 except FileNotFoundError:
                     previews[change.path] = "<missing on disk>"
 
+        host_os = "Windows (cmd.exe)" if os.name == "nt" else os.name
         prompt = (
             f"TASK: {task.title} ({task.id})\n"
+            f"HOST_OS: {host_os}\n"
             f"ASSIGNED STAFF ROLE: {task.assigned_role_id}\n"
+            f"CURRENT verify_command: {task.verify_command or '(none)'}\n"
             f"ATTEMPT: {task.attempts}/{task.max_attempts}\n"
             f"DESCRIPTION: {task.description}\n"
             f"ACCEPTANCE CRITERIA: {json.dumps(task.acceptance_criteria)}\n"
@@ -494,6 +503,8 @@ class LeaderAgent:
         feedback = str(raw.get("feedback", "")).strip()
         if verify_failed and verify_err not in feedback:
             feedback = f"{verify_err} — {feedback}".strip(" —")
+        raw_updated_cmd = raw.get("updated_verify_command")
+        updated_cmd = str(raw_updated_cmd).strip() if raw_updated_cmd is not None else None
         if not approved and not next_steps:
             next_steps = [
                 f"Review Leader comment for '{task.title}' and fix issues inside {task.owned_paths}.",
@@ -502,6 +513,7 @@ class LeaderAgent:
             approved=approved,
             feedback=feedback,
             next_steps=next_steps,
+            updated_verify_command=updated_cmd,
         )
 
     def audit_goal(

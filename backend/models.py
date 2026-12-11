@@ -126,6 +126,7 @@ class ReviewDecision(BaseModel):
     approved: bool
     feedback: str = ""
     next_steps: list[str] = Field(default_factory=list)
+    updated_verify_command: str | None = None
     checked_at: datetime = Field(default_factory=utc_now)
 
 

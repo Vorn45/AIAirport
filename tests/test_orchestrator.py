@@ -369,3 +369,46 @@ def test_leader_plan_can_add_specialist_role_and_audit_99_percent(tmp_path, monk
     assert any(s.id == "db_dev" for s in team.staff)
     assert any(e.event_type == "role_added" for e in finished.events)
     assert (ws_dir / "migrations" / "001.sql").exists()
+
+
+def test_leader_can_repair_broken_verify_command_during_review(tmp_path, monkeypatch):
+    from backend.agents.leader import LeaderAgent
+    from backend.models import ReviewDecision
+
+    ws_dir = tmp_path / "ws_repair_cmd"
+    state_dir = tmp_path / "state_repair_cmd"
+    team = default_team_config()
+    store = StateStore(state_dir)
+    orch = Orchestrator(team=team, store=store)
+
+    run = orch.create_run(
+        goal="Create module with broken verify command repaired by Leader",
+        workspace_dir=ws_dir,
+        deep_mode=False,
+    )
+    orch.plan_only(run, verify_command="this_command_does_not_exist_xyz")
+
+    orig_review = LeaderAgent.review_task
+    calls = {"count": 0}
+
+    def _repair_review(self, task, workspace):
+        calls["count"] += 1
+        if (
+            task.verification
+            and not task.verification.passed
+            and task.verify_command == "this_command_does_not_exist_xyz"
+        ):
+            return ReviewDecision(
+                approved=False,
+                feedback="Verify command failed because executable does not exist; switching to none.",
+                next_steps=["Re-submit so verification passes."],
+                updated_verify_command="",
+            )
+        return orig_review(self, task, workspace)
+
+    monkeypatch.setattr(LeaderAgent, "review_task", _repair_review)
+    finished = orch.execute_run(run)
+
+    assert calls["count"] >= 2
+    assert finished.status == GoalStatus.COMPLETED
+    assert any(e.event_type == "verify_command_updated" for e in finished.events)

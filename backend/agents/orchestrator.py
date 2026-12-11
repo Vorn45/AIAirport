@@ -402,6 +402,20 @@ class Orchestrator:
                     return
 
                 task.status = TaskStatus.CHANGES_REQUESTED
+                if decision.updated_verify_command is not None:
+                    task.verify_command = decision.updated_verify_command
+                    self._emit(
+                        run,
+                        actor=self.team.leader.id,
+                        event_type="verify_command_updated",
+                        message=(
+                            f"Leader updated verify_command for '{task.title}' to: "
+                            f"{task.verify_command or '(none)'}"
+                        ),
+                        level="info",
+                        task_id=task.id,
+                        callback=callback,
+                    )
                 feedback = _format_decision_feedback(decision)
                 next_hint = f" | Next: {'; '.join(decision.next_steps)}" if decision.next_steps else ""
                 self._emit(
