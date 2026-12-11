@@ -412,3 +412,36 @@ def test_leader_can_repair_broken_verify_command_during_review(tmp_path, monkeyp
     assert calls["count"] >= 2
     assert finished.status == GoalStatus.COMPLETED
     assert any(e.event_type == "verify_command_updated" for e in finished.events)
+
+
+def test_multimodal_image_extraction_and_delete_missing_file_guard(tmp_path):
+    import pytest
+    from backend.providers.base import extract_image_attachments
+
+    img_path = tmp_path / "shot.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    imgs = extract_image_attachments(
+        {
+            "attachments": [
+                {
+                    "filename": "shot.png",
+                    "content_type": "image/png",
+                    "stored_path": str(img_path),
+                }
+            ]
+        }
+    )
+    assert len(imgs) == 1
+    assert imgs[0]["mime_type"] == "image/png"
+    assert imgs[0]["base64"]
+
+    ws = WorkspaceManager(tmp_path / "ws_del", ConflictGuard())
+    role = default_team_config().staff[0]
+    ws.guard.acquire_locks("t-del", role, ["backend/nope.py"])
+    with pytest.raises(FileNotFoundError, match="Cannot delete missing file"):
+        ws.apply_changes(
+            "t-del",
+            role,
+            ["backend/nope.py"],
+            [{"path": "backend/nope.py", "action": "delete"}],
+        )

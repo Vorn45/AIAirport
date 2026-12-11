@@ -27,8 +27,9 @@ from backend.models import (
 from backend.providers import create_provider
 
 
-LEADER_UNDERSTAND_SYSTEM = """You are the Leader (Tech Lead) analyzing a Project Object and a human's goal BEFORE planning tasks.
-Examine the project's manifests, README, code symbols, and any attached files.
+LEADER_UNDERSTAND_SYSTEM = """You are the Leader (Tech Lead) analyzing a Project Object, any attached files/screenshots, and a human's goal BEFORE planning tasks.
+Examine the project's manifests, README, code symbols, and attached files (and visually inspect any attached screenshots/images to see what element, UI, or error the human is pointing at).
+IMPORTANT: Attached image/screenshot files are VISUAL REFERENCES explaining what the human sees or wants changed inside the project — do NOT interpret deleting/editing the uploaded screenshot itself as the goal unless the human explicitly names that file path inside the workspace.
 
 Decide whether the human's goal is clear enough to execute accurately:
 - If the goal is clear and actionable (or the human already answered questions), set `is_clear: true` and `questions: []`.
@@ -54,6 +55,7 @@ STRICT RULES TO PREVENT WORK CONFLICTS:
 5. ALWAYS match the project's EXISTING language & tech stack from `DETECTED PROJECT STACK` and `EXISTING WORKSPACE FILES` (e.g., Java/Spring, JavaScript/TypeScript/Node/Vue/React, Go, C#, PHP, Rust, Python). Do NOT default to Python unless the project is Python or the user asked for Python.
 6. For `verify_command`, scope implementation tasks to checking ONLY their own files (e.g., `python -m py_compile app/core.py` or `npx tsc --noEmit`) — NEVER run the full `pytest` / test suite on an implementation task if `qa_engineer` still needs to update/fix tests downstream! Put full test runs on the QA/test task.
 7. Respect `HOST_OS`: on Windows (`cmd.exe`), NEVER use POSIX/bash commands like `test -f`, `test ! -f`, `rm -rf`, `grep`, or `cat` in `verify_command` (use `python -c ...`, `node -e ...`, `pytest`, `npm test`, etc., or `""`).
+8. If `ATTACHED USER FILES` contains screenshots/images (`image/*`), inspect what UI component, text, or error is SHOWN inside the screenshot, use `search_code` / `read_file` to locate the real workspace source file(s), and assign tasks on those workspace files — NEVER plan a task to delete an uploaded screenshot attachment!
 
 If you need to inspect existing files or trace errors first, call a read skill before finalizing your plan:
   {"action": "analyze_project"}
@@ -90,7 +92,8 @@ LEADER_REVIEW_SYSTEM = """You are the Leader (Tech Lead) checking a Staff agent'
 Check whether:
 1. The changed files satisfy the task description and acceptance criteria.
 2. The automated verification command passed (if one ran).
-3. There are no defects, edge-case bugs, or missing pieces.
+3. If the task intended to edit or delete files in the workspace, `FILES CHANGED` is non-empty and modified real existing workspace files (NEVER approve a task that "deleted" a non-existent file or made zero actual changes when work was requested).
+4. There are no defects, edge-case bugs, or missing pieces.
 
 CRITICAL: If the Staff work is NOT yet correct (or verification failed), set `approved: false`, explain clearly what is wrong in `feedback`, AND provide concrete `next_steps` pointing directly to that Staff role on what to fix next.
 Also: if `verify_command` failed ONLY because the command itself used a missing/invalid OS syntax (like `'test'` on Windows) rather than a code bug, set `"updated_verify_command"` to a valid cross-platform replacement command (or `""` if none is needed) so the next attempt can verify cleanly!
@@ -271,7 +274,7 @@ class LeaderAgent:
                 {
                     "filename": a.filename,
                     "content_type": a.content_type,
-                    "text_preview": a.text_preview[:3000] if a.text_preview else "<binary/file>",
+                    "text_preview": a.text_preview[:3000] if a.text_preview else "<attached image/file — inspect visually if image/*>",
                 }
                 for a in attachments
             ]
@@ -287,6 +290,7 @@ class LeaderAgent:
             "phase": "leader_understand",
             "goal": goal,
             "project_object": project_obj,
+            "attachments": [a.model_dump(mode="json") for a in (attachments or [])],
         }
         raw = self.provider.complete_json(LEADER_UNDERSTAND_SYSTEM, prompt, context=ctx)
         raw_questions = raw.get("questions", [])
@@ -329,7 +333,7 @@ class LeaderAgent:
                     "filename": a.filename,
                     "content_type": a.content_type,
                     "size_bytes": a.size_bytes,
-                    "text_preview": a.text_preview[:4000] if a.text_preview else "<binary/file>",
+                    "text_preview": a.text_preview[:4000] if a.text_preview else "<attached image/file — inspect visually if image/*>",
                 }
                 for a in attachments
             ]
@@ -358,6 +362,7 @@ class LeaderAgent:
             "goal": goal,
             "staff": staff_summary,
             "workspace_files": workspace_files,
+            "attachments": [a.model_dump(mode="json") for a in (attachments or [])],
         }
 
         skill_history: list[dict[str, Any]] = []

@@ -7,7 +7,12 @@ from typing import Any
 import httpx
 
 from backend.config import settings
-from backend.providers.base import LLMProvider, ProviderError, extract_json_object
+from backend.providers.base import (
+    LLMProvider,
+    ProviderError,
+    extract_image_attachments,
+    extract_json_object,
+)
 
 
 class GeminiProvider(LLMProvider):
@@ -33,9 +38,14 @@ class GeminiProvider(LLMProvider):
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
         }
+        user_parts: list[dict[str, Any]] = [{"text": user_prompt}]
+        for img in extract_image_attachments(context):
+            user_parts.append(
+                {"inlineData": {"mimeType": img["mime_type"], "data": img["base64"]}}
+            )
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "contents": [{"role": "user", "parts": user_parts}],
             "generationConfig": {
                 "temperature": 0.2,
                 "responseMimeType": "application/json",

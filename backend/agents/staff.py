@@ -92,7 +92,7 @@ class StaffAgent:
                 {
                     "filename": a.filename,
                     "content_type": a.content_type,
-                    "text_preview": a.text_preview[:5000] if a.text_preview else "<binary/file>",
+                    "text_preview": a.text_preview[:5000] if a.text_preview else "<attached image/file — inspect visually if image/*>",
                 }
                 for a in attachments
             ]
@@ -128,6 +128,7 @@ class StaffAgent:
             "attempt": task.attempts,
             "feedback": previous_feedback,
             "workspace_files": existing_files,
+            "attachments": [a.model_dump(mode="json") for a in (attachments or [])],
         }
 
         steps = max(1, max_skill_steps)

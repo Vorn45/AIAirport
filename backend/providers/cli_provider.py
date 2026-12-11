@@ -8,7 +8,12 @@ import shutil
 import subprocess
 from typing import Any
 
-from backend.providers.base import LLMProvider, ProviderError, extract_json_object
+from backend.providers.base import (
+    LLMProvider,
+    ProviderError,
+    extract_image_attachments,
+    extract_json_object,
+)
 
 
 KNOWN_CLIS = ("git", "agy", "claude", "codex", "gemini", "opencode")
@@ -91,10 +96,19 @@ class CLIProvider(LLMProvider):
         user_prompt: str,
         context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        images = extract_image_attachments(context)
+        image_note = ""
+        if images:
+            paths_txt = "\n".join(f"- {img['filename']}: {img['stored_path']}" for img in images)
+            image_note = (
+                "\n\nATTACHED VISUAL SCREENSHOTS ON DISK "
+                "(read/view these files directly if needed to see what the human is pointing at):\n"
+                f"{paths_txt}\n"
+            )
         combined_prompt = (
             f"{system_prompt}\n\n"
             "IMPORTANT: Return ONLY a valid JSON object matching the schema.\n\n"
-            f"{user_prompt}"
+            f"{user_prompt}{image_note}"
         )
         cmd, use_shell, send_stdin = self._build_command(combined_prompt)
         env = os.environ.copy()

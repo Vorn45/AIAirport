@@ -6,7 +6,12 @@ from typing import Any
 import httpx
 
 from backend.config import settings
-from backend.providers.base import LLMProvider, ProviderError, extract_json_object
+from backend.providers.base import (
+    LLMProvider,
+    ProviderError,
+    extract_image_attachments,
+    extract_json_object,
+)
 
 
 class OpenAIProvider(LLMProvider):
@@ -36,13 +41,27 @@ class OpenAIProvider(LLMProvider):
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        images = extract_image_attachments(context)
+        if images:
+            user_content: list[dict[str, Any]] | str = [
+                {"type": "text", "text": user_prompt},
+                *[
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{img['mime_type']};base64,{img['base64']}"},
+                    }
+                    for img in images
+                ],
+            ]
+        else:
+            user_content = user_prompt
         payload = {
             "model": self.model,
             "temperature": 0.2,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": user_content},
             ],
         }
         with httpx.Client(timeout=120.0) as client:

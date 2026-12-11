@@ -6,7 +6,12 @@ from typing import Any
 import httpx
 
 from backend.config import settings
-from backend.providers.base import LLMProvider, ProviderError, extract_json_object
+from backend.providers.base import (
+    LLMProvider,
+    ProviderError,
+    extract_image_attachments,
+    extract_json_object,
+)
 
 
 class AnthropicProvider(LLMProvider):
@@ -33,12 +38,30 @@ class AnthropicProvider(LLMProvider):
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
+        images = extract_image_attachments(context)
+        if images:
+            content: list[dict[str, Any]] | str = [
+                *[
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img["mime_type"],
+                            "data": img["base64"],
+                        },
+                    }
+                    for img in images
+                ],
+                {"type": "text", "text": user_prompt},
+            ]
+        else:
+            content = user_prompt
         payload = {
             "model": self.model,
             "max_tokens": 4096,
             "temperature": 0.2,
             "system": system_prompt + "\n\nRespond with a valid JSON object only.",
-            "messages": [{"role": "user", "content": user_prompt}],
+            "messages": [{"role": "user", "content": content}],
         }
         with httpx.Client(timeout=120.0) as client:
             resp = client.post(self.API_URL, headers=headers, json=payload)

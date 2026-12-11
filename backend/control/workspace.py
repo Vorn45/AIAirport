@@ -151,6 +151,10 @@ class WorkspaceManager:
                         f"Patch target not found in '{norm}'. Read the file first for exact text."
                     )
                 new_text = old_text.replace(find_str, replace_str, 1)
+            elif action == "delete":
+                if not target.exists():
+                    raise FileNotFoundError(f"Cannot delete missing file: {norm}")
+                new_text = ""
             else:
                 new_text = ""
 

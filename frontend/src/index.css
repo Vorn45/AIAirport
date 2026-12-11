@@ -133,6 +133,8 @@ body {
   border: 1px solid var(--border);
   background: var(--panel);
   color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .cli-pill.ok {
